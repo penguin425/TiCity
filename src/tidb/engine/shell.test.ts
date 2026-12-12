@@ -10,6 +10,7 @@ import { createLabSynchronizer } from './lab-projections'
 import { createTraceFlows } from './trace-flows'
 import {
   cityFrameDelay,
+  cityScrollDelay,
   cityPixelRatio,
   cityProjectionAspect,
   cityViewOcclusion,
@@ -76,6 +77,14 @@ describe('city shell trace replay gate', () => {
     expect(cityFrameDelay(250)).toBe(50)
     expect(cityFrameDelay(500)).toBe(100)
     expect(cityFrameDelay(5_000)).toBe(100)
+  })
+
+  it('gives native panel scrolling a turn only when rendering is slow', () => {
+    const panel = { scrollHeight: 803, clientHeight: 398 }
+    expect(cityScrollDelay(650, 'ArrowDown', panel)).toBeGreaterThan(0)
+    expect(cityScrollDelay(16, 'ArrowDown', panel)).toBe(0)
+    expect(cityScrollDelay(650, 'w', panel)).toBe(0)
+    expect(cityScrollDelay(650, 'PageUp', { ...panel, clientHeight: 803 })).toBe(0)
   })
 
   it('changes labs on reused event IDs and only updates labs entering or leaving view', () => {

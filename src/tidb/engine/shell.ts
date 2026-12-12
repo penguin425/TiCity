@@ -103,6 +103,18 @@ export function cityFrameDelay(renderDurationMs: number): number {
   return renderDurationMs > 100 ? Math.min(100, renderDurationMs / 5) : 0
 }
 
+// On a software GPU a single frame can outlast the entire native scroll.
+// Reserve a short input window only for an overflowing, keyboard-focused panel.
+export function cityScrollDelay(
+  frameMs: number,
+  key: string,
+  panel: Pick<HTMLElement, 'scrollHeight' | 'clientHeight'>,
+): number {
+  if (frameMs <= 100) return 0
+  if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'PageDown' && key !== 'PageUp') return 0
+  return panel.scrollHeight > panel.clientHeight ? 350 : 0
+}
+
 function verticalFraming(width: number, height: number): number {
   return width > 900 ? height * 0.075 : 0
 }
@@ -201,6 +213,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   let disposed = false
   let lastTime = 0
   let nextFrameAt = 0
+  let lastFrameMs = 0
   let lastStateTick = -1
   let lastTrace: TraceReceipt | null = null
   let networkEmphasis = false
@@ -269,6 +282,15 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     resize()
   }
 
+  function onScrollKey(event: KeyboardEvent): void {
+    const target = event.target
+    if (!running || event.defaultPrevented || !(target instanceof HTMLElement) ||
+        target.tabIndex < 0 || target === renderer.domElement) return
+    const now = performance.now()
+    const delay = cityScrollDelay(Math.max(lastFrameMs, now - lastTime), event.key, target)
+    if (delay > 0) nextFrameAt = Math.max(nextFrameAt, now + delay)
+  }
+
   function frame(time: number): void {
     if (!running || disposed) return
     const startedAt = performance.now()
@@ -276,6 +298,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       raf = window.requestAnimationFrame(frame)
       return
     }
+    lastFrameMs = lastTime === 0 ? 0 : time - lastTime
     const delta = lastTime === 0 ? 1 / 60 : Math.min(0.05, Math.max(0, (time - lastTime) / 1000))
     lastTime = time
     controls.update(delta)
@@ -333,6 +356,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     if (running || disposed) return
     running = true
     lastTime = 0
+    lastFrameMs = 0
     nextFrameAt = 0
     raf = window.requestAnimationFrame(frame)
   }
@@ -348,6 +372,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize)
   resizeObserver?.observe(container)
   window.addEventListener('resize', resize)
+  container.addEventListener('keydown', onScrollKey)
   resize()
   setTheme(theme)
   if (options.autoStart !== false) start()
@@ -395,6 +420,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       disposed = true
       resizeObserver?.disconnect()
       window.removeEventListener('resize', resize)
+      container.removeEventListener('keydown', onScrollKey)
       audio.dispose()
       labels.dispose()
       picker.dispose()

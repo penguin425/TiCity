@@ -23,6 +23,7 @@ recorded in `NOTICE`.
   respect GC retention and remove fixed-step drift on long updates.
 - Reuse Machine timeline elements, skip unchanged projections and shadow
   invalidations, release selection references and reduce render-target memory.
+  Leave time for native keyboard scrolling when software rendering is slow.
 - Extract the TiFlash trace builder, diagnostic projections, control schema
   and version queues. Record read policy and latency in privacy-safe metadata.
 
