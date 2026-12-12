@@ -6,8 +6,11 @@
  * machines. This module has no renderer or browser dependencies.
  */
 
+import { FixedStepClock } from './clock'
+import { DEFAULT_TIDB_CONTROLS, normalizeControl } from './controls'
 import { getScenario } from './scenarios'
 import { analyzeSql } from './sql'
+import { VersionQueue } from './version-queue'
 import {
   createLockLabState,
   detectWaitForCycle,
@@ -35,18 +38,15 @@ import {
   planGcCompaction,
   reduceGcLabState,
 } from './gc-lab'
-import {
-  createTiFlashMppLabState,
-  freezeTiFlashMppLabSnapshot,
-  isTiFlashMppLabDelta,
-  reduceTiFlashMppLabState,
-} from './tiflash-mpp-lab'
+import { freezeTiFlashMppLabSnapshot } from './tiflash-mpp-lab'
+import { appendTiFlashMppTrace } from './tiflash-mpp-trace'
 import {
   clonePeers,
   createRegions,
   createTopology,
   KEYSPACE_END,
   regionForKey,
+  representativeRegions,
 } from './topology'
 import {
   TIDB_MODEL_VERSION,
@@ -86,34 +86,14 @@ import type {
   TraceStateSnapshot,
   TraceTransactionSnapshot,
   TraceTransactionStage,
-  TraceTiFlashMppLabSnapshot,
   TransactionState,
 } from './types'
 
-const DEFAULT_FIXED_STEP_SECONDS = 1 / 30
+export { DEFAULT_TIDB_CONTROLS } from './controls'
+
 const TSO_BASE = 1_000_000_000
 const MAX_TRANSACTIONS = 64
-
-export const DEFAULT_TIDB_CONTROLS: Readonly<TiDBControls> = Object.freeze({
-  qps: 24,
-  writeRatio: 0.3,
-  keyDistribution: 'uniform',
-  transactionMode: 'pessimistic',
-  commitProtocol: 'auto',
-  readPolicy: 'leader',
-  regionSplitThresholdMiB: 96,
-  gcLifetimeSeconds: 600,
-  networkLatencyMs: 12,
-  tiflashLagSeconds: 1.5,
-  playbackSpeed: 1,
-  paused: false,
-})
-
-interface PendingTiFlashVersion {
-  readyAt: number
-  ts: number
-  versions: number
-}
+const MAX_BACKGROUND_REGIONS = 512
 
 interface DetailedRegionProjection {
   readonly region: RegionState
@@ -348,10 +328,6 @@ class SeededRng {
   }
 }
 
-function clamp(value: number, minimum: number, maximum: number): number {
-  return value < minimum ? minimum : value > maximum ? maximum : value
-}
-
 function createMetrics(): TiCityState['metrics'] {
   return {
     statements: 0,
@@ -410,44 +386,20 @@ function makeInitialState(seed: number): TiCityState {
   }
 }
 
-function hashTable(table: string | null): number {
-  let hash = 2_166_136_261
-  for (const char of table ?? 'unknown') {
-    hash ^= char.charCodeAt(0)
-    hash = Math.imul(hash, 16_777_619)
-  }
-  return hash >>> 0
-}
-
 function asRegionIds(
   requested: readonly number[] | undefined,
   analysis: SqlAnalysis,
   regions: readonly RegionState[],
 ): number[] {
-  if (requested && requested.length > 0) {
-    return [...new Set(requested)]
-      .filter((id) => regions.some((region) => region.id === id))
+  const scan = analysis.statementKind === 'aggregate' || analysis.statementKind === 'range_read'
+  const selected = requested?.length
+    ? [...new Set(requested)].map((id) => regions.find((region) => region.id === id))
+    : representativeRegions(regions, analysis.table, scan)
+  // A TiFlash query cannot silently skip a Region without a learner.
+  if (analysis.accessPath === 'tiflash_mpp' && selected.some((region) => !region?.tiflashReplica)) {
+    return []
   }
-
-  const baseIndex = hashTable(analysis.table) % regions.length
-  if (analysis.accessPath === 'tiflash_mpp') {
-    return regions.filter((region) => region.tiflashReplica).slice(0, 3).map((region) => region.id)
-  }
-  if (analysis.statementKind === 'aggregate') {
-    return [
-      regions[baseIndex].id,
-      regions[(baseIndex + 1) % regions.length].id,
-      regions[(baseIndex + 2) % regions.length].id,
-    ]
-  }
-  if (analysis.statementKind === 'range_read') {
-    return [
-      regions[baseIndex].id,
-      regions[(baseIndex + 1) % regions.length].id,
-      regions[(baseIndex + 2) % regions.length].id,
-    ]
-  }
-  return [regions[baseIndex].id]
+  return selected.flatMap((region) => region ? [region.id] : [])
 }
 
 function resolvedProtocol(
@@ -485,19 +437,17 @@ export function createTiDBSimulation(
   options: TiDBSimulationOptions = {},
 ): TiDBSimulationApi {
   const seed = (options.seed ?? 0x5eed425) >>> 0
-  const fixedStepSeconds = options.fixedStepSeconds ?? DEFAULT_FIXED_STEP_SECONDS
-  if (!Number.isFinite(fixedStepSeconds) || fixedStepSeconds <= 0) {
-    throw new RangeError('fixedStepSeconds must be a positive finite number.')
-  }
-
+  const clock = new FixedStepClock(options.fixedStepSeconds)
+  const fixedStepSeconds = clock.secondsPerStep
   const state = makeInitialState(seed)
+  let scenarioStartState: TiCityState | null = null
   const rng = new SeededRng(seed)
-  let accumulator = 0
   let workloadCredit = 0
   let sequentialKey = KEYSPACE_END - 100_000
   let receiptCounter = 0
   let transactionCounter = 0
-  let tiflashQueue: PendingTiFlashVersion[] = []
+  const tiflashQueue = new VersionQueue()
+  const gcQueue = new VersionQueue()
 
   function nextTs(): number {
     const physical = TSO_BASE + Math.floor(state.t * 1_000) * 1_000
@@ -528,51 +478,52 @@ export function createTiDBSimulation(
     if (!state.tiflash.available) return
     state.tiflash.targetTs = Math.max(state.tiflash.targetTs, ts)
     state.tiflash.pendingVersions += versions
-    tiflashQueue.push({
-      readyAt: state.t + state.controls.tiflashLagSeconds,
-      ts,
-      versions,
-    })
+    tiflashQueue.enqueue(state.t, state.t + state.controls.tiflashLagSeconds, ts, versions)
+    if (state.controls.tiflashLagSeconds === 0) applyTiFlashQueue()
   }
 
   function applyTiFlashQueue(): void {
-    let consumed = 0
-    while (consumed < tiflashQueue.length &&
-           tiflashQueue[consumed].readyAt <= state.t + 1e-12) {
-      const pending = tiflashQueue[consumed]
+    let pending = tiflashQueue.oldest
+    const readyThrough = state.t + 8 * Number.EPSILON * state.t
+    while (pending && pending.readyAt <= readyThrough) {
       state.tiflash.resolvedTs = Math.max(state.tiflash.resolvedTs, pending.ts)
-      state.tiflash.pendingVersions = Math.max(
-        0,
-        state.tiflash.pendingVersions - pending.versions,
-      )
-      consumed++
+      state.tiflash.pendingVersions -= pending.versions
+      tiflashQueue.removeOldest()
+      pending = tiflashQueue.oldest
     }
-    if (consumed > 0) tiflashQueue.splice(0, consumed)
-    state.tiflash.lagSeconds = state.tiflash.pendingVersions > 0
-      ? Math.max(0, state.tiflash.targetTs - state.tiflash.resolvedTs) / 1_000_000
-      : 0
+    // Age of the oldest unapplied batch. Idle time between writes is not lag.
+    state.tiflash.lagSeconds = pending ? state.t - pending.enqueuedAt : 0
+  }
+
+  function recordObsoleteVersions(commitTs: number, versions: number): void {
+    // Compact workloads model a superseded version per mutation. Group by
+    // replacement commit second, retaining the latest exact TSO in each bin.
+    gcQueue.enqueue(state.t, Math.floor(commitTs / 1_000_000), commitTs, versions)
+    state.gc.obsoleteVersions += versions
   }
 
   function advanceGc(): void {
     const target = TSO_BASE +
       Math.max(0, Math.floor((state.t - state.controls.gcLifetimeSeconds) * 1_000)) * 1_000
-    const activeStarts = state.transactions
-      .filter((transaction) =>
-        transaction.phase === 'active' ||
-        transaction.phase === 'prewriting' ||
-        transaction.phase === 'committing',
-      )
-      .map((transaction) => transaction.startTs)
-    const oldest = activeStarts.length > 0 ? Math.min(...activeStarts) : null
+    let oldest: number | null = null
+    for (const transaction of state.transactions) {
+      if (transaction.phase === 'active' ||
+          transaction.phase === 'prewriting' ||
+          transaction.phase === 'committing') {
+        oldest = oldest === null ? transaction.startTs : Math.min(oldest, transaction.startTs)
+      }
+    }
     state.gc.blockedByStartTs = oldest
     const permitted = oldest === null ? target : Math.min(target, oldest - 1)
-    const previous = state.gc.safePoint
     state.gc.safePoint = Math.max(state.gc.safePoint, permitted)
-    if (state.gc.safePoint > previous && state.gc.obsoleteVersions > 0) {
-      const collected = Math.min(
-        state.gc.obsoleteVersions,
-        Math.max(1, Math.floor((state.gc.safePoint - previous) / 10_000)),
-      )
+    // Only the predecessors are counted. Keep them until every replacement
+    // in the bin is itself strictly before the published safe point.
+    let collected = 0
+    while (gcQueue.oldest && gcQueue.oldest.ts < state.gc.safePoint) {
+      collected += gcQueue.oldest.versions
+      gcQueue.removeOldest()
+    }
+    if (collected > 0) {
       state.gc.obsoleteVersions -= collected
       state.gc.collectedVersions += collected
       state.metrics.gcRuns++
@@ -607,8 +558,14 @@ export function createTiDBSimulation(
 
   function runBackgroundWork(): void {
     workloadCredit += state.controls.qps * fixedStepSeconds
-    const statements = Math.floor(workloadCredit)
-    workloadCredit -= statements
+    // Thirty credits of 1/30 can stop just short of a whole statement.
+    const statements = Math.floor(workloadCredit + 1e-12)
+    workloadCredit = Math.max(0, workloadCredit - statements)
+    let commits = 0
+    let latestCommit = 0
+    let replicated = 0
+    let latestReplicated = 0
+    let splitCandidate: RegionState | undefined
 
     for (let index = 0; index < statements; index++) {
       state.metrics.statements++
@@ -626,19 +583,29 @@ export function createTiDBSimulation(
       }
 
       state.metrics.writes++
-      const startTs = allocateTs()
+      allocateTs() // start_ts, separate from the compact commit timestamp
       const commitTs = allocateTs()
       if (applyRaftWithoutTrace(region)) {
         state.metrics.commits++
         region.sizeMiB += 0.0005
-        state.gc.obsoleteVersions++
+        commits++
+        latestCommit = commitTs
+        if (region.tiflashReplica) {
+          replicated++
+          latestReplicated = commitTs
+        }
+        if (!splitCandidate && region.sizeMiB >= state.controls.regionSplitThresholdMiB &&
+            region.endKey - region.startKey > 1 && state.regions.length < MAX_BACKGROUND_REGIONS) {
+          splitCandidate = region
+        }
       } else {
         state.metrics.rollbacks++
       }
-      /* Keep the optimizer from proving these allocations irrelevant: the two
-         values model distinct TSO requests even in the aggregated workload. */
-      void startTs
     }
+    if (commits > 0) recordObsoleteVersions(latestCommit, commits)
+    if (replicated > 0) enqueueTiFlash(latestReplicated, replicated)
+    // Only the first eligible Region written this tick gets an admin proposal.
+    if (splitCandidate) splitRegion(splitCandidate.id)
   }
 
   function fixedStep(): void {
@@ -733,6 +700,29 @@ export function createTiDBSimulation(
     return true
   }
 
+  function ensureWriteLeader(
+    region: RegionState,
+    transactionId: string | undefined,
+    builder: TraceBuilder,
+    path: TracePath = 'critical',
+  ): boolean {
+    if (ensureLeader(region, builder, path)) return true
+    builder.add(
+      'raft',
+      'quorum_unavailable',
+      'Raft quorum unavailable',
+      `Region ${region.id} cannot confirm a leader with a live voter quorum.`,
+      {
+        status: 'failed',
+        regionId: region.id,
+        transactionId,
+        path,
+        metadata: { term: region.term },
+      },
+    )
+    return false
+  }
+
   function replicateRaft(
     region: RegionState,
     operation: string,
@@ -740,22 +730,7 @@ export function createTiDBSimulation(
     builder: TraceBuilder,
     path: TracePath = 'critical',
   ): boolean {
-    if (!ensureLeader(region, builder, path)) {
-      builder.add(
-        'raft',
-        'quorum_unavailable',
-        'Raft quorum unavailable',
-        `Region ${region.id} has no live leader.`,
-        {
-          status: 'failed',
-          regionId: region.id,
-          transactionId,
-          path,
-          metadata: { term: region.term },
-        },
-      )
-      return false
-    }
+    if (!ensureWriteLeader(region, transactionId, builder, path)) return false
 
     const nextIndex = region.commitIndex + 1
     const leader = region.peers.find((peer) => peer.storeId === region.leaderStoreId)
@@ -836,7 +811,7 @@ export function createTiDBSimulation(
     return true
   }
 
-  function splitRegion(regionId: number, builder: TraceBuilder): void {
+  function splitRegion(regionId: number, builder?: TraceBuilder): void {
     const index = state.regions.findIndex((region) => region.id === regionId)
     if (index < 0) return
     const region = state.regions[index]
@@ -845,8 +820,11 @@ export function createTiDBSimulation(
     const midpoint = Math.floor((region.startKey + oldEnd) / 2)
     if (midpoint <= region.startKey || midpoint >= oldEnd) return
     // Split is a replicated admin command; range and epoch change on apply.
-    if (!replicateRaft(region, 'region_split', undefined, builder)) return
-    const nextId = Math.max(...state.regions.map((candidate) => candidate.id)) + 1
+    const applied = builder
+      ? replicateRaft(region, 'region_split', undefined, builder)
+      : applyRaftWithoutTrace(region)
+    if (!applied) return
+    const nextId = state.regions.length // IDs are contiguous and never retired.
     const halfSize = region.sizeMiB / 2
     region.startKey = midpoint
     region.sizeMiB = halfSize
@@ -866,7 +844,7 @@ export function createTiDBSimulation(
      */
     state.regions.splice(index, 0, sibling)
     state.metrics.regionSplits++
-    builder.add(
+    builder?.add(
       'kv',
       'region_split',
       'TiKV split the hot Region',
@@ -964,6 +942,8 @@ export function createTiDBSimulation(
     const committed = outcome === 'committed'
     const analysisSnapshot = freezeAnalysis(analysis)
     const replay: ReplaySpec = Object.freeze({
+      readPolicy: state.controls.readPolicy,
+      networkLatencyMs: state.controls.networkLatencyMs,
       modelVersion: state.modelVersion,
       seed: state.seed,
       scenarioId,
@@ -1179,1235 +1159,28 @@ export function createTiDBSimulation(
     )
   }
 
-  /**
-   * Model-9 fixed TiFlash/MPP vertical slice. Region Raft learner replication
-   * is persistent storage state; MPP tunnels carry ephemeral aggregate blocks.
-   */
   function traceDetailedTiFlashMpp(
     id: string,
     analysis: SqlAnalysis,
     builder: TraceBuilder,
     warnings: string[],
   ): TraceReceipt {
-    const anticipatedSnapshotTs = nextTs()
-    let tiflashMppLab: TraceTiFlashMppLabSnapshot =
-      createTiFlashMppLabState(anticipatedSnapshotTs)
-
-    function projection(): TraceStateSnapshot {
-      return freezeTraceSnapshot({
-        modelVersion: state.modelVersion,
-        tsoLastAllocated: state.tso.lastAllocated,
-        transaction: null,
-        regions: [],
-        tiflashMppLab,
-      })
-    }
-
-    function addTiFlashMppEvent(
-      domain: TraceDomain,
-      kind: string,
-      label: string,
-      detail: string,
-      options: EventOptions & {
-        deltas: readonly TraceStateDelta[]
+    const startTs = appendTiFlashMppTrace({
+      anticipatedSnapshotTs: nextTs(),
+      allocateTs,
+      append(domain, kind, label, detail, options, tiflashMppLab) {
+        return builder.add(domain, kind, label, detail, {
+          ...options,
+          snapshot: freezeTraceSnapshot({
+            modelVersion: state.modelVersion,
+            tsoLastAllocated: state.tso.lastAllocated,
+            transaction: null,
+            regions: [],
+            tiflashMppLab,
+          }),
+        })
       },
-    ): TraceEvent {
-      if (options.deltas.length === 0) {
-        throw new Error(`TiFlash/MPP event ${kind} requires a typed delta.`)
-      }
-      for (const delta of options.deltas) {
-        if (!isTiFlashMppLabDelta(delta)) {
-          throw new Error(`TiFlash/MPP event ${kind} received ${delta.kind}.`)
-        }
-        tiflashMppLab = reduceTiFlashMppLabState(tiflashMppLab, delta)
-      }
-      return builder.add(domain, kind, label, detail, {
-        ...options,
-        snapshot: projection(),
-      })
-    }
-
-    const commitEvents = new Map<number, TraceEvent>()
-    let presentationFence: string | undefined
-    for (const learner of tiflashMppLab.learners) {
-      const index = learner.leaderCommitIndex + 1
-      const committed = addTiFlashMppEvent(
-        'raft',
-        'tiflash_raft_leader_commit',
-        `Region ${learner.regionId} committed a Raft entry`,
-        'The TiKV leader committed one synthetic table mutation before the analytical query.',
-        {
-          source: learner.leaderStoreId,
-          target: learner.leaderStoreId,
-          regionId: learner.regionId,
-          dependsOn: [],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${learner.regionId}`,
-          deltas: [{
-            kind: 'tiflash_replica_raft_commit',
-            regionId: learner.regionId,
-            index,
-          }],
-          metadata: {
-            plane: 'persistent_region_raft',
-            index,
-            synthetic: true,
-          },
-        },
-      )
-      commitEvents.set(learner.regionId, committed)
-      presentationFence = committed.id
-    }
-
-    const receiveEvents = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const learner of tiflashMppLab.learners) {
-      const committed = commitEvents.get(learner.regionId)
-      if (!committed) throw new Error(`Missing Region ${learner.regionId} commit.`)
-      const received = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_learner_receive',
-        `Region ${learner.regionId} learner received the entry`,
-        'The non-voting TiFlash learner received the ordinary Region Raft log entry through the proxy path.',
-        {
-          source: learner.leaderStoreId,
-          target: learner.learnerStoreId,
-          regionId: learner.regionId,
-          dependsOn: [committed.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${learner.regionId}`,
-          deltas: [{
-            kind: 'tiflash_replica_receive',
-            regionId: learner.regionId,
-            index: learner.leaderCommitIndex,
-            replicationMode: 'raft_log',
-          }],
-          metadata: {
-            plane: 'persistent_region_raft',
-            learnerRole: 'learner',
-            voter: false,
-          },
-        },
-      )
-      receiveEvents.set(learner.regionId, received)
-      presentationFence = received.id
-    }
-
-    const region24Received = receiveEvents.get(24)
-    if (!region24Received) throw new Error('Missing Region 24 receive event.')
-    const apply24 = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_learner_apply_command',
-      'Region 24 applied the Raft command',
-      'TiFlash applied the synthetic Put/Delete command to the Region cache; this is persistent replication, not MPP data.',
-      {
-        source: 'tiflash-proxy',
-        target: 'tiflash-1',
-        regionId: 24,
-        dependsOn: [region24Received.id],
-        branchId: 'region-24',
-        deltas: [{
-          kind: 'tiflash_replica_apply',
-          regionId: 24,
-          index: 241,
-        }],
-        metadata: {
-          plane: 'persistent_region_raft',
-          index: 241,
-        },
-      },
-    )
-    const flush24 = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_dm_committed_flush',
-      'Region 24 wrote committed rows to DeltaMerge',
-      'Committed Region-cache data was written to TiFlash storage before the learner applied index advanced.',
-      {
-        source: 'tiflash-1',
-        target: 'tiflash-1',
-        regionId: 24,
-        dependsOn: [apply24.id],
-        branchId: 'region-24',
-        deltas: [{
-          kind: 'tiflash_replica_dm_flush',
-          regionId: 24,
-          index: 241,
-          aggregateVersionCount: 1,
-        }],
-        metadata: {
-          plane: 'persistent_region_raft',
-          aggregateVersionCount: 1,
-        },
-      },
-    )
-    const applied24 = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_learner_applied_advance',
-      'Region 24 advanced learner applied index',
-      'The applied index advanced only after the committed storage write completed.',
-      {
-        source: 'tiflash-1',
-        target: 'tiflash-1',
-        regionId: 24,
-        dependsOn: [flush24.id],
-        branchId: 'region-24',
-        deltas: [{
-          kind: 'tiflash_replica_applied_advance',
-          regionId: 24,
-          from: 240,
-          to: 241,
-        }],
-        metadata: {
-          plane: 'persistent_region_raft',
-          appliedIndex: 241,
-        },
-      },
-    )
-
-    const queryReceived = addTiFlashMppEvent(
-      'client',
-      'tiflash_mpp_query_received',
-      'TiDB received the grouped aggregate',
-      'The trace retains a synthetic query class and table token, never SQL text, keys, or group values.',
-      {
-        source: 'client',
-        target: 'tidb-1',
-        dependsOn: [
-          applied24.id,
-          receiveEvents.get(25)?.id ?? '',
-          receiveEvents.get(26)?.id ?? '',
-        ],
-        deltas: [{
-          kind: 'tiflash_mpp_query_received',
-          queryToken: 'query-mpp-1',
-          queryClass: 'grouped_aggregate',
-        }],
-        metadata: {
-          queryToken: 'query-mpp-1',
-          queryClass: 'grouped_aggregate',
-        },
-      },
-    )
-
-    const startTs = allocateTs()
-    if (startTs !== anticipatedSnapshotTs) {
-      throw new Error('TiFlash/MPP snapshot TSO changed after fixture creation.')
-    }
-    const snapshotEvent = addTiFlashMppEvent(
-      'tso',
-      'tiflash_mpp_snapshot_tso',
-      'PD allocated the query snapshot TSO',
-      'One synthetic start_ts identifies the MVCC snapshot requested from every Region.',
-      {
-        source: 'tidb-1',
-        target: 'pd-1',
-        dependsOn: [queryReceived.id],
-        deltas: [{
-          kind: 'tiflash_mpp_snapshot_tso',
-          timestamp: startTs,
-        }],
-        metadata: {
-          snapshotTs: startTs,
-          synthetic: true,
-        },
-      },
-    )
-
-    const safeTsObserved = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_safe_ts_read_state_update',
-      'Per-Region safe-ts read state was observed',
-      'Region 24 can use the self-safe-ts fast path. Regions 25 and 26 remain behind and must use ReadIndex.',
-      {
-        source: 'tiflash-proxy',
-        target: 'tiflash-1',
-        dependsOn: [snapshotEvent.id],
-        deltas: tiflashMppLab.learners.map((learner): TraceStateDelta => ({
-          kind: 'tiflash_mpp_safe_ts_observed',
-          regionId: learner.regionId,
-          leaderSafeTs: learner.leaderSafeTs,
-          selfSafeTs: learner.selfSafeTs,
-          lagBucket: learner.safeTsLagBucket,
-        })),
-        metadata: {
-          regionCount: 3,
-          correctnessScope: 'per_region',
-          observationOnly: true,
-          stateMutation: false,
-        },
-      },
-    )
-
-    const provisioning = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_replica_placement_observed',
-      'TiDB observed provisioned TiFlash replicas',
-      'AVAILABLE and PROGRESS make the access path eligible; they do not prove live snapshot readiness.',
-      {
-        source: 'tidb-1',
-        target: 'tiflash-placement',
-        dependsOn: [safeTsObserved.id],
-        deltas: [{
-          kind: 'tiflash_mpp_provisioning_observed',
-          available: true,
-          progress: 1,
-          meaning: 'placement_only_not_snapshot_readiness',
-        }],
-        metadata: {
-          available: true,
-          progress: 1,
-          snapshotReady: false,
-        },
-      },
-    )
-    const accessPath = addTiFlashMppEvent(
-      'sql',
-      'tiflash_mpp_access_path_selected',
-      'Optimizer selected the TiFlash MPP path',
-      'This declared success fixture models an allowed costed MPP choice; replica presence alone does not force MPP.',
-      {
-        source: 'tidb-1',
-        target: 'tidb-1',
-        dependsOn: [provisioning.id],
-        deltas: [{
-          kind: 'tiflash_mpp_access_path',
-          selected: true,
-          optimizerMode: 'allow_mpp_costed',
-        }],
-        metadata: {
-          optimizerChoice: 'declared_success_fixture',
-          accessPath: 'tiflash_mpp',
-        },
-      },
-    )
-    const fragmentsBuilt = addTiFlashMppEvent(
-      'sql',
-      'tiflash_mpp_fragments_built',
-      'TiDB built two MPP fragments',
-      'The scan fragment performs partial aggregation and HashPartition; the final fragment receives, aggregates, and PassThroughs to TiDB.',
-      {
-        source: 'tidb-1',
-        target: 'tidb-1',
-        dependsOn: [accessPath.id],
-        deltas: [{
-          kind: 'tiflash_mpp_fragments_build',
-          fragmentCount: 2,
-        }],
-        metadata: {
-          fragmentCount: 2,
-          aggregateStages: 2,
-        },
-      },
-    )
-    const scheduled = addTiFlashMppEvent(
-      'sql',
-      'tiflash_mpp_regions_scheduled',
-      'TiDB grouped Regions by TiFlash store',
-      'Regions 24 and 26 map to one scan task; Region 25 maps to the other. A Region is not automatically one MPP task.',
-      {
-        source: 'tidb-1',
-        target: 'tiflash-scheduler',
-        dependsOn: [fragmentsBuilt.id],
-        deltas: [{
-          kind: 'tiflash_mpp_regions_schedule',
-          regionCount: 3,
-          storeCount: 2,
-          policy: 'group_regions_by_tiflash_address',
-        }],
-        metadata: {
-          regionCount: 3,
-          storeCount: 2,
-        },
-      },
-    )
-    const tasksBuilt = addTiFlashMppEvent(
-      'sql',
-      'tiflash_mpp_tasks_built',
-      'TiDB instantiated four MPP tasks',
-      'Each fragment has one task per participating TiFlash store in this fixture.',
-      {
-        source: 'tidb-1',
-        target: 'tiflash-scheduler',
-        dependsOn: [scheduled.id],
-        deltas: [{
-          kind: 'tiflash_mpp_tasks_build',
-          taskCount: 4,
-        }],
-        metadata: {
-          taskCount: 4,
-          scanTaskCount: 2,
-          finalTaskCount: 2,
-        },
-      },
-    )
-    const tunnelsBuilt = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_mpp_tunnels_planned',
-      'TiDB planned six ephemeral MPP tunnels',
-      'Four HashPartition task links and two PassThrough root links are planned in TiDB; TiFlash server tunnels are registered only after task dispatch.',
-      {
-        source: 'tidb-1',
-        target: 'tiflash-1',
-        dependsOn: [tasksBuilt.id],
-        deltas: [{
-          kind: 'tiflash_mpp_tunnels_build',
-          hashTunnelCount: 4,
-          rootTunnelCount: 2,
-        }],
-        metadata: {
-          tunnelCount: 6,
-          persistence: 'ephemeral_query_blocks',
-        },
-      },
-    )
-
-    const dispatchDeltas: TraceStateDelta[] = tiflashMppLab.tasks.map((task) => ({
-      kind: 'tiflash_mpp_task_stage',
-      taskId: task.id,
-      from: 'built',
-      to: 'dispatched',
-    }))
-    const dispatched = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_mpp_dispatch_batch',
-      'TiDB dispatched four tasks concurrently',
-      'The event is a deterministic batch and does not claim a production network arrival order.',
-      {
-        source: 'tidb-1',
-        target: 'tiflash-mpp',
-        dependsOn: [tunnelsBuilt.id],
-        deltas: dispatchDeltas,
-        metadata: {
-          taskCount: 4,
-          concurrent: true,
-        },
-      },
-    )
-    const preparedDeltas: TraceStateDelta[] = tiflashMppLab.tasks.map((task) => ({
-      kind: 'tiflash_mpp_task_stage',
-      taskId: task.id,
-      from: 'dispatched',
-      to: 'prepared',
-    }))
-    const prepared = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_mpp_tasks_prepared',
-      'TiFlash prepared and registered all tasks',
-      'Each task decoded its DAG request, registered tunnels, and became ready for its fragment work.',
-      {
-        source: 'tiflash-mpp',
-        target: 'tiflash-mpp',
-        dependsOn: [dispatched.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_tunnels_register',
-            tunnelCount: 6,
-          },
-          ...preparedDeltas,
-        ],
-        metadata: {
-          preparedTaskCount: 4,
-        },
-      },
-    )
-    const gatingStarted = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_snapshot_gating_started',
-      'Scan tasks began per-Region snapshot gating',
-      'Snapshot correctness is checked independently for every Region before the DeltaMerge scan.',
-      {
-        source: 'tiflash-mpp',
-        target: 'tiflash-learners',
-        dependsOn: [prepared.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-1',
-            from: 'prepared',
-            to: 'snapshot_gating',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-2',
-            from: 'prepared',
-            to: 'snapshot_gating',
-          },
-        ],
-        metadata: {
-          regionCount: 3,
-          nodeGlobalResolvedTsUsed: false,
-        },
-      },
-    )
-
-    const safeChecks = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const regionId of [24, 25, 26]) {
-      const check = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_snapshot_safe_ts_check',
-        `Region ${regionId} compared start_ts with self safe-ts`,
-        regionId === 24
-          ? 'The requested snapshot is at or below this learner self safe-ts, so ReadIndex can be skipped safely.'
-          : 'This learner self safe-ts is behind the requested snapshot, so TiFlash must use ReadIndex and wait for apply.',
-        {
-          source: regionId === 25 ? 'tiflash-2' : 'tiflash-1',
-          target: regionId === 25 ? 'tiflash-2' : 'tiflash-1',
-          regionId,
-          dependsOn: [gatingStarted.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_mpp_snapshot_gate',
-            regionId,
-            action: 'check_safe_ts',
-          }],
-          metadata: {
-            gate: 'self_safe_ts_compare',
-            readIndexSkipped: regionId === 24,
-          },
-        },
-      )
-      safeChecks.set(regionId, check)
-      presentationFence = check.id
-    }
-
-    const check24 = safeChecks.get(24)
-    if (!check24) throw new Error('Missing Region 24 safe-ts check.')
-    const ready24 = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_snapshot_gate_ready_safe_ts',
-      'Region 24 passed through self safe-ts',
-      'The learner can serve the requested MVCC snapshot without ReadIndex; this does not mean stale or inconsistent output.',
-      {
-        source: 'tiflash-1',
-        target: 'task-scan-1',
-        regionId: 24,
-        dependsOn: [check24.id],
-        branchId: 'region-24',
-        deltas: [{
-          kind: 'tiflash_mpp_snapshot_gate',
-          regionId: 24,
-          action: 'ready_safe_ts',
-        }],
-        metadata: {
-          gateReason: 'self_safe_ts',
-          staleRead: false,
-        },
-      },
-    )
-
-    const requestEvents = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const regionId of [25, 26]) {
-      const check = safeChecks.get(regionId)
-      if (!check) throw new Error(`Missing Region ${regionId} safe-ts check.`)
-      const learner = tiflashMppLab.learners.find((candidate) =>
-        candidate.regionId === regionId)
-      if (!learner) throw new Error(`Missing Region ${regionId} learner.`)
-      const requested = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_read_index_requested',
-        `Region ${regionId} requested ReadIndex`,
-        'ReadIndex asks the Region leader for the committed index needed by this snapshot; it does not copy data.',
-        {
-          source: learner.learnerStoreId,
-          target: learner.leaderStoreId,
-          regionId,
-          dependsOn: [check.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_mpp_snapshot_gate',
-            regionId,
-            action: 'request_read_index',
-          }],
-          metadata: {
-            operation: 'read_index',
-            transfersData: false,
-          },
-        },
-      )
-      requestEvents.set(regionId, requested)
-      presentationFence = requested.id
-    }
-
-    const returnEvents = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const [regionId, requiredReadIndex] of [[25, 251], [26, 261]] as const) {
-      const requested = requestEvents.get(regionId)
-      if (!requested) throw new Error(`Missing Region ${regionId} ReadIndex request.`)
-      const learner = tiflashMppLab.learners.find((candidate) =>
-        candidate.regionId === regionId)
-      if (!learner) throw new Error(`Missing Region ${regionId} learner.`)
-      const returned = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_read_index_returned',
-        `Region ${regionId} received required ReadIndex`,
-        'The response identifies the committed Raft index the local learner must have applied before reading.',
-        {
-          source: learner.leaderStoreId,
-          target: learner.learnerStoreId,
-          regionId,
-          dependsOn: [requested.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_mpp_snapshot_gate',
-            regionId,
-            action: 'return_read_index',
-            requiredReadIndex,
-          }],
-          metadata: {
-            requiredReadIndex,
-            synthetic: true,
-          },
-        },
-      )
-      returnEvents.set(regionId, returned)
-      presentationFence = returned.id
-    }
-
-    const waitEvents = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const regionId of [25, 26]) {
-      const returned = returnEvents.get(regionId)
-      if (!returned) throw new Error(`Missing Region ${regionId} ReadIndex response.`)
-      const waiting = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_learner_wait_applied',
-        `Region ${regionId} waited for learner apply`,
-        'TiFlash waits for local persistent Raft application instead of returning an older snapshot.',
-        {
-          source: regionId === 25 ? 'tiflash-2' : 'tiflash-1',
-          target: regionId === 25 ? 'tiflash-2' : 'tiflash-1',
-          regionId,
-          dependsOn: [returned.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${regionId}`,
-          status: 'active',
-          deltas: [{
-            kind: 'tiflash_mpp_snapshot_gate',
-            regionId,
-            action: 'wait_applied',
-          }],
-          metadata: {
-            returnsStaleRows: false,
-          },
-        },
-      )
-      waitEvents.set(regionId, waiting)
-      presentationFence = waiting.id
-    }
-
-    const applyTail = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const [regionId, from, to, storeId] of [
-      [25, 250, 251, 'tiflash-2'],
-      [26, 260, 261, 'tiflash-1'],
-    ] as const) {
-      const waiting = waitEvents.get(regionId)
-      const received = receiveEvents.get(regionId)
-      if (!waiting || !received) {
-        throw new Error(`Missing Region ${regionId} replication prerequisites.`)
-      }
-      const applied = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_learner_apply_command',
-        `Region ${regionId} applied the pending Raft command`,
-        'The learner applied persistent Region state while the query gate waited.',
-        {
-          source: 'tiflash-proxy',
-          target: storeId,
-          regionId,
-          dependsOn: [received.id],
-          presentationAfter: presentationFence ?? waiting.id,
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_replica_apply',
-            regionId,
-            index: to,
-          }],
-          metadata: {
-            plane: 'persistent_region_raft',
-            index: to,
-          },
-        },
-      )
-      const flushed = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_dm_committed_flush',
-        `Region ${regionId} wrote committed rows to DeltaMerge`,
-        'The persistent write completes before this learner publishes the newer applied index.',
-        {
-          source: storeId,
-          target: storeId,
-          regionId,
-          dependsOn: [applied.id],
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_replica_dm_flush',
-            regionId,
-            index: to,
-            aggregateVersionCount: 1,
-          }],
-          metadata: {
-            plane: 'persistent_region_raft',
-            aggregateVersionCount: 1,
-          },
-        },
-      )
-      const advanced = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_learner_applied_advance',
-        `Region ${regionId} reached required applied index`,
-        'The applied-index waiter can now be released without advancing a node-global resolved-ts.',
-        {
-          source: storeId,
-          target: storeId,
-          regionId,
-          dependsOn: [flushed.id],
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_replica_applied_advance',
-            regionId,
-            from,
-            to,
-          }],
-          metadata: {
-            appliedIndex: to,
-            nodeGlobalResolvedTsAdvanced: false,
-          },
-        },
-      )
-      applyTail.set(regionId, advanced)
-      presentationFence = advanced.id
-    }
-
-    const readIndexReady = new Map<number, TraceEvent>()
-    presentationFence = undefined
-    for (const regionId of [25, 26]) {
-      const advanced = applyTail.get(regionId)
-      if (!advanced) throw new Error(`Missing Region ${regionId} apply tail.`)
-      const ready = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_snapshot_gate_ready_read_index',
-        `Region ${regionId} passed ReadIndex plus apply`,
-        'The learner applied the returned index, so the requested MVCC snapshot can proceed.',
-        {
-          source: regionId === 25 ? 'tiflash-2' : 'tiflash-1',
-          target: regionId === 25 ? 'task-scan-2' : 'task-scan-1',
-          regionId,
-          dependsOn: [advanced.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: `region-${regionId}`,
-          deltas: [{
-            kind: 'tiflash_mpp_snapshot_gate',
-            regionId,
-            action: 'ready_read_index',
-          }],
-          metadata: {
-            gateReason: 'read_index_applied',
-            staleRead: false,
-          },
-        },
-      )
-      readIndexReady.set(regionId, ready)
-      presentationFence = ready.id
-    }
-
-    const locksChecked = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_mvcc_lock_checks_complete',
-      'All Region MVCC lock checks completed',
-      'The successful fixture found zero locks. A lock or timeout would take a separate error/retry branch, not return stale rows.',
-      {
-        source: 'tiflash-learners',
-        target: 'tiflash-storage',
-        dependsOn: [
-          ready24.id,
-          readIndexReady.get(25)?.id ?? '',
-          readIndexReady.get(26)?.id ?? '',
-        ],
-        deltas: [24, 25, 26].map((regionId): TraceStateDelta => ({
-          kind: 'tiflash_mpp_snapshot_gate',
-          regionId,
-          action: 'lock_check',
-          lockCount: 0,
-        })),
-        metadata: {
-          regionCount: 3,
-          aggregateLockCount: 0,
-        },
-      },
-    )
-
-    const scansStarted = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_dm_snapshot_scans_started',
-      'Two scan tasks built DeltaMerge snapshot readers',
-      'Each scan task uses the same requested snapshot TSO after all owned Regions pass their independent gates.',
-      {
-        source: 'tiflash-storage',
-        target: 'tiflash-mpp',
-        dependsOn: [locksChecked.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-1',
-            from: 'snapshot_gating',
-            to: 'scanning',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-2',
-            from: 'snapshot_gating',
-            to: 'scanning',
-          },
-        ],
-        metadata: {
-          scanTaskCount: 2,
-          rowValuesRetained: false,
-        },
-      },
-    )
-
-    const validated = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_regions_post_read_validated',
-      'Region epochs and ranges were revalidated',
-      'After storage readers were built, TiFlash verified that Region split, merge, and epoch state had not invalidated their ranges.',
-      {
-        source: 'tiflash-storage',
-        target: 'tiflash-mpp',
-        dependsOn: [scansStarted.id],
-        deltas: [24, 25, 26].map((regionId): TraceStateDelta => ({
-          kind: 'tiflash_mpp_snapshot_gate',
-          regionId,
-          action: 'post_read_validate',
-        })),
-        metadata: {
-          regionCount: 3,
-          validation: 'epoch_and_range',
-        },
-      },
-    )
-
-    const partialAggregated = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_partial_hash_aggregate_complete',
-      'Scan tasks completed partial aggregation',
-      'Only bucketed aggregate block counts are retained; no group keys or result values enter the trace.',
-      {
-        source: 'tiflash-storage',
-        target: 'tiflash-mpp',
-        dependsOn: [validated.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-1',
-            from: 'scanning',
-            to: 'partial_aggregated',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-2',
-            from: 'scanning',
-            to: 'partial_aggregated',
-          },
-        ],
-        metadata: {
-          taskCount: 2,
-          rowsBucket: 'small',
-        },
-      },
-    )
-
-    const exchangeStarted = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_hash_partition_started',
-      'Scan tasks hash-partitioned aggregate blocks',
-      'HashPartition scatters ephemeral aggregate blocks to both final tasks; it is not broadcast and not Raft.',
-      {
-        source: 'fragment-scan',
-        target: 'fragment-final',
-        dependsOn: [partialAggregated.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-1',
-            from: 'partial_aggregated',
-            to: 'exchange_sending',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-2',
-            from: 'partial_aggregated',
-            to: 'exchange_sending',
-          },
-        ],
-        metadata: {
-          exchangeType: 'hash_partition',
-          persistence: 'ephemeral_query_blocks',
-        },
-      },
-    )
-
-    const hashSendEvents: TraceEvent[] = []
-    presentationFence = undefined
-    for (const tunnelId of [
-      'tunnel-hash-1',
-      'tunnel-hash-2',
-      'tunnel-hash-3',
-      'tunnel-hash-4',
-    ] as const) {
-      const tunnel = tiflashMppLab.tunnels.find((candidate) =>
-        candidate.id === tunnelId)
-      if (!tunnel) throw new Error(`Missing ${tunnelId}.`)
-      const sent = addTiFlashMppEvent(
-        'tiflash',
-        'tiflash_hash_exchange_send',
-        `${tunnelId} sent aggregate blocks`,
-        'One bounded packet aggregate represents the ephemeral block flow on this task-to-task tunnel.',
-        {
-          source: tunnel.sourceTaskId,
-          target: tunnel.targetTaskId,
-          dependsOn: [exchangeStarted.id],
-          ...(presentationFence
-            ? { presentationAfter: presentationFence }
-            : {}),
-          branchId: tunnelId,
-          deltas: [{
-            kind: 'tiflash_mpp_tunnel_data',
-            tunnelId,
-            action: 'send',
-            packetCount: 1,
-            bytesBucket: 'small',
-          }],
-          metadata: {
-            exchangeType: 'hash_partition',
-            locality: tunnel.locality,
-            packetCount: 1,
-          },
-        },
-      )
-      hashSendEvents.push(sent)
-      presentationFence = sent.id
-    }
-
-    const hashReceived = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_hash_exchange_received',
-      'Final tasks received all HashPartition blocks',
-      'Local and remote receivers decoded the same ephemeral packet format before final aggregation.',
-      {
-        source: 'fragment-scan',
-        target: 'fragment-final',
-        dependsOn: hashSendEvents.map((event) => event.id),
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-1',
-            from: 'prepared',
-            to: 'exchange_receiving',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-2',
-            from: 'prepared',
-            to: 'exchange_receiving',
-          },
-          ...([
-            'tunnel-hash-1',
-            'tunnel-hash-2',
-            'tunnel-hash-3',
-            'tunnel-hash-4',
-          ] as const).map((tunnelId): TraceStateDelta => ({
-            kind: 'tiflash_mpp_tunnel_data',
-            tunnelId,
-            action: 'receive',
-            packetCount: 1,
-            bytesBucket: 'small',
-          })),
-        ],
-        metadata: {
-          tunnelCount: 4,
-          packetCount: 4,
-        },
-      },
-    )
-
-    const finalAggregated = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_final_hash_aggregate_complete',
-      'Final tasks completed the second aggregation stage',
-      'Each final task combined its received partitions without exposing group keys or aggregate values.',
-      {
-        source: 'fragment-final',
-        target: 'fragment-final',
-        dependsOn: [hashReceived.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-1',
-            from: 'exchange_receiving',
-            to: 'final_aggregated',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-2',
-            from: 'exchange_receiving',
-            to: 'final_aggregated',
-          },
-        ],
-        metadata: {
-          taskCount: 2,
-          resultValuesRetained: false,
-        },
-      },
-    )
-
-    const rootSent = addTiFlashMppEvent(
-      'tiflash',
-      'tiflash_root_passthrough_sent',
-      'Two PassThrough streams sent result blocks to TiDB',
-      'Each final task has one root stream to the TiDB virtual task. PassThrough is not broadcast.',
-      {
-        source: 'fragment-final',
-        target: 'tidb-root',
-        dependsOn: [finalAggregated.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-1',
-            from: 'final_aggregated',
-            to: 'root_streaming',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-2',
-            from: 'final_aggregated',
-            to: 'root_streaming',
-          },
-          {
-            kind: 'tiflash_mpp_tunnel_data',
-            tunnelId: 'tunnel-root-1',
-            action: 'send',
-            packetCount: 1,
-            bytesBucket: 'small',
-          },
-          {
-            kind: 'tiflash_mpp_tunnel_data',
-            tunnelId: 'tunnel-root-2',
-            action: 'send',
-            packetCount: 1,
-            bytesBucket: 'small',
-          },
-        ],
-        metadata: {
-          exchangeType: 'pass_through',
-          rootStreamCount: 2,
-        },
-      },
-    )
-
-    const gathered = addTiFlashMppEvent(
-      'return',
-      'tiflash_mpp_gather_decoded',
-      'TiDB MPPGather decoded result chunks',
-      'The first root packet supplies a complete chunk in this fixture; other streams may still be pending.',
-      {
-        source: 'tidb-root',
-        target: 'tidb-1',
-        dependsOn: [rootSent.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_tunnel_data',
-            tunnelId: 'tunnel-root-1',
-            action: 'receive',
-            packetCount: 1,
-            bytesBucket: 'small',
-          },
-          {
-            kind: 'tiflash_mpp_result_stage',
-            from: 'idle',
-            to: 'chunks_decoded',
-            rootStreamCount: 1,
-            chunksDecoded: 1,
-            rowsBucket: 'none',
-          },
-        ],
-        metadata: {
-          rootStreamCount: 1,
-          chunksDecoded: 1,
-        },
-      },
-    )
-    const columnsSent = addTiFlashMppEvent(
-      'return',
-      'tiflash_client_columns_sent',
-      'TiDB sent result-column metadata',
-      'The client protocol boundary begins without retaining SQL text or column values in the model snapshot.',
-      {
-        source: 'tidb-1',
-        target: 'client',
-        dependsOn: [gathered.id],
-        deltas: [{
-          kind: 'tiflash_mpp_result_stage',
-          from: 'chunks_decoded',
-          to: 'columns_sent',
-          rootStreamCount: 1,
-          chunksDecoded: 1,
-          rowsBucket: 'none',
-        }],
-        metadata: {
-          columnsSent: true,
-        },
-      },
-    )
-    const rowsStreamed = addTiFlashMppEvent(
-      'return',
-      'tiflash_client_rows_streamed',
-      'TiDB streamed a bounded aggregate row bucket',
-      'Rows may cross the client boundary before every task status report finishes; only a small bucket is retained.',
-      {
-        source: 'tidb-1',
-        target: 'client',
-        dependsOn: [columnsSent.id],
-        deltas: [{
-          kind: 'tiflash_mpp_result_stage',
-          from: 'columns_sent',
-          to: 'rows_streaming',
-          rootStreamCount: 1,
-          chunksDecoded: 1,
-          rowsBucket: 'small',
-        }],
-        metadata: {
-          rowsBucket: 'small',
-          exactValuesRetained: false,
-        },
-      },
-    )
-    const gatherProgress = addTiFlashMppEvent(
-      'return',
-      'tiflash_mpp_gather_progress',
-      'TiDB consumed the remaining root stream',
-      'The second root packet extends streaming output after the first chunk has crossed the client boundary.',
-      {
-        source: 'tidb-root',
-        target: 'tidb-1',
-        dependsOn: [rowsStreamed.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_tunnel_data',
-            tunnelId: 'tunnel-root-2',
-            action: 'receive',
-            packetCount: 1,
-            bytesBucket: 'small',
-          },
-          {
-            kind: 'tiflash_mpp_result_stage',
-            from: 'rows_streaming',
-            to: 'rows_streaming',
-            rootStreamCount: 2,
-            chunksDecoded: 2,
-            rowsBucket: 'small',
-          },
-        ],
-        metadata: { rootStreamCount: 2, chunksDecoded: 2 },
-      },
-    )
-    const streamsEof = addTiFlashMppEvent(
-      'return',
-      'tiflash_root_streams_eof',
-      'Both root streams reached EOF',
-      'All bounded root packets were consumed. Stream completion is distinct from dispatch acceptance.',
-      {
-        source: 'tidb-root',
-        target: 'tidb-1',
-        dependsOn: [gatherProgress.id],
-        deltas: [{
-          kind: 'tiflash_mpp_result_stage',
-          from: 'rows_streaming',
-          to: 'streams_eof',
-          rootStreamCount: 2,
-          chunksDecoded: 2,
-          rowsBucket: 'small',
-        }],
-        metadata: {
-          rootStreamCount: 2,
-          eof: true,
-        },
-      },
-    )
-    addTiFlashMppEvent(
-      'return',
-      'tiflash_client_query_complete',
-      'TiDB completed the client response',
-      'The successful baseline ends with zero retries, no fallback, and no stale-read result.',
-      {
-        source: 'tidb-1',
-        target: 'client',
-        dependsOn: [streamsEof.id],
-        deltas: [
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-1',
-            from: 'exchange_sending',
-            to: 'complete',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-scan-2',
-            from: 'exchange_sending',
-            to: 'complete',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-1',
-            from: 'root_streaming',
-            to: 'complete',
-          },
-          {
-            kind: 'tiflash_mpp_task_stage',
-            taskId: 'task-final-2',
-            from: 'root_streaming',
-            to: 'complete',
-          },
-          {
-            kind: 'tiflash_mpp_result_stage',
-            from: 'streams_eof',
-            to: 'client_complete',
-            rootStreamCount: 2,
-            chunksDecoded: 2,
-            rowsBucket: 'small',
-          },
-        ],
-        metadata: {
-          retryCount: 0,
-          fallbackToTiKV: false,
-          staleRead: false,
-        },
-      },
-    )
-
-    if (builder.events.length > tiflashMppLab.configuration.maxEventNodes) {
-      throw new Error('TiFlash/MPP trace exceeded its renderer event capacity.')
-    }
+    })
     state.metrics.statements++
     state.metrics.reads++
     state.tiflash.mppQueries++
@@ -4255,7 +3028,7 @@ export function createTiDBSimulation(
       region.sizeMiB += 0.05
       region.hotScore += 2
     }
-    state.gc.obsoleteVersions += regions.length
+    recordObsoleteVersions(commitTs, regions.length)
     advanceGc()
     return recordReceipt(
       id,
@@ -4872,7 +3645,7 @@ export function createTiDBSimulation(
         source: tidbB,
         target: clientB,
         transactionId: transactionBId,
-        dependsOn: [victimRollback.id],
+        dependsOn: [resolved.id],
         branchId: clientB,
         deltas: [{
           kind: 'deadlock_client_error',
@@ -4930,6 +3703,7 @@ export function createTiDBSimulation(
         regionId: regions[1].id,
         transactionId: transactionAId,
         dependsOn: [resolved.id],
+        presentationAfter: error1213.id,
         branchId: clientA,
         metadata: {
           resourceId: resourceB,
@@ -6120,14 +4894,12 @@ export function createTiDBSimulation(
             ? { presentationAfter: previousAsyncPrewriteResult.id }
             : {}),
           branchId: `async_commit-region-${regionId}`,
-          deltas: index === 0
-            ? [{
-              kind: 'protocol_lane_stage',
-              laneId: 'async_commit',
-              from: 'selected',
-              to: 'prewriting',
-            }]
-            : [],
+          deltas: [{
+            kind: 'protocol_region_dispatch',
+            laneId: 'async_commit',
+            regionId,
+            operation: 'prewrite',
+          }],
           metadata: {
             useAsyncCommit: true,
             tryOnePc: false,
@@ -6245,7 +5017,7 @@ export function createTiDBSimulation(
     )
     const asyncBackgroundApplies = new Map<number, TraceEvent>()
     let previousAsyncBackgroundApply: TraceEvent | null = null
-    for (const [index, regionId] of [25, 26].entries()) {
+    for (const regionId of [25, 26]) {
       const dispatch = addProtocolEvent(
         'txn2pc',
         'async_commit_background_dispatch',
@@ -6261,14 +5033,12 @@ export function createTiDBSimulation(
             : {}),
           path: 'background',
           branchId: `async_commit-background-${regionId}`,
-          deltas: index === 0
-            ? [{
-              kind: 'protocol_lane_stage',
-              laneId: 'async_commit',
-              from: 'client_acknowledged',
-              to: 'background',
-            }]
-            : [],
+          deltas: [{
+            kind: 'protocol_region_dispatch',
+            laneId: 'async_commit',
+            regionId,
+            operation: 'commit_async',
+          }],
           metadata: {
             criticalPath: false,
             scheduling: 'deterministic_after_client_boundary_model_policy',
@@ -6474,7 +5244,7 @@ export function createTiDBSimulation(
     )
     const twoPrewriteResults = new Map<number, TraceEvent>()
     let previousTwoPcPrewriteResult: TraceEvent | null = null
-    for (const [index, regionId] of [27, 28].entries()) {
+    for (const regionId of [27, 28]) {
       const dispatch = addProtocolEvent(
         'txn2pc',
         'two_pc_prewrite_dispatch',
@@ -6489,14 +5259,12 @@ export function createTiDBSimulation(
             ? { presentationAfter: previousTwoPcPrewriteResult.id }
             : {}),
           branchId: `two_pc-region-${regionId}`,
-          deltas: index === 0
-            ? [{
-              kind: 'protocol_lane_stage',
-              laneId: 'two_pc',
-              from: 'selected',
-              to: 'prewriting',
-            }]
-            : [],
+          deltas: [{
+            kind: 'protocol_region_dispatch',
+            laneId: 'two_pc',
+            regionId,
+            operation: 'prewrite',
+          }],
           metadata: {
             tryOnePc: false,
             useAsyncCommit: false,
@@ -6722,7 +5490,9 @@ export function createTiDBSimulation(
     state.metrics.statements += 3
     state.metrics.writes += 3
     state.metrics.commits += 3
-    state.gc.obsoleteVersions += 5
+    recordObsoleteVersions(oneCommitTs, 1)
+    recordObsoleteVersions(asyncCommitTs, 2)
+    recordObsoleteVersions(twoCommitTs, 2)
     trimTransactions()
     advanceGc()
     return recordReceipt(
@@ -7281,7 +6051,7 @@ export function createTiDBSimulation(
       previousPresentation: TraceEvent | null,
     ): readonly TraceEvent[] {
       let presentationAfter = previousPresentation?.id
-      return storeIds.map((storeId, index) => {
+      return storeIds.map((storeId) => {
         const event = addGcEvent(
           'gc_store_safe_point_detected',
           `${storeId} detected the greater safe point`,
@@ -7293,21 +6063,11 @@ export function createTiDBSimulation(
             ...(presentationAfter ? { presentationAfter } : {}),
             path: 'background',
             branchId: `round-${round}-${storeId}`,
-            deltas: [
-              ...(index === 0
-                ? [{
-                  kind: 'gc_phase' as const,
-                  round,
-                  from: 'publishing_safe_point' as const,
-                  to: 'tikv_observing' as const,
-                }]
-                : []),
-              {
-                kind: 'gc_store_safe_point' as const,
-                storeId,
-                safePoint,
-              },
-            ],
+            deltas: [{
+              kind: 'gc_store_safe_point',
+              storeId,
+              safePoint,
+            }],
             metadata: {
               storeId,
               safePoint,
@@ -7862,6 +6622,22 @@ export function createTiDBSimulation(
         metadata: { startTs },
       },
     )
+    // The compact trace is synchronous. Resolve every destination before
+    // recording a successful request to it, including secondary Regions.
+    // A forced conflict stops at the primary's optimistic prewrite check.
+    const destinations = request.forceConflict ? [regions[0]] : regions
+    for (const region of destinations) {
+      if (ensureWriteLeader(region, transaction.id, builder)) continue
+      const reason = transaction.mode === 'pessimistic'
+        ? `Region ${region.id} has no available leader for its in-memory pessimistic lock.`
+        : `Region ${region.id} is unavailable before optimistic prewrite.`
+      failTransaction(transaction, builder, tidbId, warnings, reason)
+      addReturn(builder, false, tidbId)
+      state.metrics.statements++
+      state.metrics.writes++
+      return recordReceipt(id, scenarioId, analysis, startTs, null,
+        'rolled_back', protocol, builder, warnings)
+    }
     builder.add(
       'txn2pc',
       'protocol_selection',
@@ -7882,29 +6658,6 @@ export function createTiDBSimulation(
 
     if (transaction.mode === 'pessimistic') {
       for (const region of regions) {
-        if (!ensureLeader(region, builder)) {
-          failTransaction(
-            transaction,
-            builder,
-            tidbId,
-            warnings,
-            `Region ${region.id} has no available leader for its in-memory pessimistic lock.`,
-          )
-          addReturn(builder, false, tidbId)
-          state.metrics.statements++
-          state.metrics.writes++
-          return recordReceipt(
-            id,
-            scenarioId,
-            analysis,
-            startTs,
-            null,
-            'rolled_back',
-            protocol,
-            builder,
-            warnings,
-          )
-        }
         const raftIndexBefore = region.commitIndex
         builder.add(
           'txn2pc',
@@ -7928,15 +6681,6 @@ export function createTiDBSimulation(
     }
 
     if (request.forceConflict) {
-      if (!ensureLeader(regions[0], builder)) {
-        failTransaction(transaction, builder, tidbId, warnings,
-          `Region ${regions[0].id} is unavailable before optimistic prewrite.`)
-        addReturn(builder, false, tidbId)
-        state.metrics.statements++
-        state.metrics.writes++
-        return recordReceipt(id, scenarioId, analysis, startTs, null,
-          'rolled_back', protocol, builder, warnings)
-      }
       transaction.phase = 'prewriting'
       builder.add('txn2pc', 'optimistic_prewrite_check', 'Check optimistic prewrite',
         'The live leader checks the optimistic start_ts against MVCC before any Raft proposal.', {
@@ -8251,13 +6995,15 @@ export function createTiDBSimulation(
       transaction.phase = 'committed'
       transaction.commitTs = commitTs
       state.metrics.commits++
+      let replicatedVersions = 0
       for (const region of regions) {
         region.sizeMiB += 0.05
         region.hotScore += 2
+        if (region.tiflashReplica) replicatedVersions++
       }
-      state.gc.obsoleteVersions += Math.max(1, regions.length)
-      if (analysis.table === 'events') {
-        enqueueTiFlash(commitTs, Math.max(1, regions.length))
+      recordObsoleteVersions(commitTs, Math.max(1, regions.length))
+      if (analysis.table === 'events' && replicatedVersions > 0) {
+        enqueueTiFlash(commitTs, replicatedVersions)
       }
     }
     if (!returnedToClient) addReturn(builder, committed, tidbId)
@@ -8427,34 +7173,21 @@ export function createTiDBSimulation(
     key: K,
     value: TiDBControls[K],
   ): void {
-    let normalized: TiDBControls[K] = value
-    if (typeof value === 'number') {
-      if (!Number.isFinite(value)) throw new RangeError(`${key} must be finite.`)
-      const limits: Partial<Record<keyof TiDBControls, readonly [number, number]>> = {
-        qps: [0, 5_000],
-        writeRatio: [0, 1],
-        regionSplitThresholdMiB: [8, 512],
-        gcLifetimeSeconds: [600, 31_536_000],
-        networkLatencyMs: [0, 5_000],
-        tiflashLagSeconds: [0, 3_600],
-        playbackSpeed: [0.1, 20],
-      }
-      const range = limits[key]
-      if (range) normalized = clamp(value, range[0], range[1]) as TiDBControls[K]
-    }
-    state.controls[key] = normalized
+    state.controls[key] = normalizeControl(key, value)
   }
 
   function reset(): void {
     const fresh = makeInitialState(seed)
     Object.assign(state, fresh)
+    scenarioStartState = null
     rng.reset(seed)
-    accumulator = 0
+    clock.reset()
     workloadCredit = 0
     sequentialKey = KEYSPACE_END - 100_000
     receiptCounter = 0
     transactionCounter = 0
-    tiflashQueue = []
+    tiflashQueue.clear()
+    gcQueue.clear()
   }
 
   function runScenario(id: ScenarioId): TraceReceipt {
@@ -8476,6 +7209,7 @@ export function createTiDBSimulation(
       }
     }
 
+    scenarioStartState = structuredClone(state)
     const analysis = analyzeSql(scenario.sql)
     const receipt = executeTrace({
       analysis,
@@ -8489,16 +7223,9 @@ export function createTiDBSimulation(
   }
 
   function update(deltaSeconds: number): void {
-    if (!Number.isFinite(deltaSeconds) || deltaSeconds < 0) {
-      throw new RangeError('deltaSeconds must be a non-negative finite number.')
-    }
-    if (state.controls.paused || deltaSeconds === 0) return
-    accumulator += deltaSeconds * state.controls.playbackSpeed
-    while (accumulator + 1e-12 >= fixedStepSeconds) {
-      fixedStep()
-      accumulator -= fixedStepSeconds
-      if (accumulator < 0 && accumulator > -1e-10) accumulator = 0
-    }
+    const { paused, playbackSpeed, qps } = state.controls
+    const steps = clock.advance(deltaSeconds, paused ? 0 : playbackSpeed, qps)
+    for (let i = 0; i < steps; i++) fixedStep()
   }
 
   function setPlayback(mode: TiCityState['playback']): void {
@@ -8519,6 +7246,9 @@ export function createTiDBSimulation(
 
   return {
     state,
+    get scenarioStartState() {
+      return scenarioStartState && structuredClone(scenarioStartState)
+    },
     update,
     setControl,
     runScenario,

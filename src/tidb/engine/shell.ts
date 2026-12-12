@@ -22,7 +22,7 @@ import { createCityPicker } from './picker'
 import type { CityPicker } from './picker'
 import { createTraceFlows } from './trace-flows'
 import type { TraceFlowController } from './trace-flows'
-import { projectCityLabs } from './lab-projections'
+import { createLabSynchronizer } from './lab-projections'
 export { projectCityLabs } from './lab-projections'
 export type { CityLabProjections } from './lab-projections'
 
@@ -103,6 +103,18 @@ export function cityFrameDelay(renderDurationMs: number): number {
   return renderDurationMs > 100 ? Math.min(100, renderDurationMs / 5) : 0
 }
 
+// On a software GPU a single frame can outlast the entire native scroll.
+// Reserve a short input window only for an overflowing, keyboard-focused panel.
+export function cityScrollDelay(
+  frameMs: number,
+  key: string,
+  panel: Pick<HTMLElement, 'scrollHeight' | 'clientHeight'>,
+): number {
+  if (frameMs <= 100) return 0
+  if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'PageDown' && key !== 'PageUp') return 0
+  return panel.scrollHeight > panel.clientHeight ? 350 : 0
+}
+
 function verticalFraming(width: number, height: number): number {
   return width > 900 ? height * 0.075 : 0
 }
@@ -170,7 +182,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   const rendering = createCityRendering(renderer, scene, camera)
   rendering.resize(width, height, cityPixelRatio(width, window.devicePixelRatio))
 
-  const city = createTiDBSceneGraph()
+  const city = createTiDBSceneGraph(rendering.invalidateShadows)
   const flows = createTraceFlows(city)
   scene.add(city.root, flows.object)
   const collision = createCollisionMap(city.colliders)
@@ -201,11 +213,12 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   let disposed = false
   let lastTime = 0
   let nextFrameAt = 0
+  let lastFrameMs = 0
   let lastStateTick = -1
   let lastTrace: TraceReceipt | null = null
   let networkEmphasis = false
   let labInspect = options.inspectLab ?? options.inspectTransactionLab ?? false
-  let labProjectionKey = ''
+  const syncDetailedLabs = createLabSynchronizer(city)
   const focusAnchor = new THREE.Vector3()
 
   function syncNetworkEmphasis(): void {
@@ -214,34 +227,6 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     if (next === networkEmphasis) return
     networkEmphasis = next
     city.setNetworkEmphasis(next)
-  }
-
-  function syncDetailedLabs(): void {
-    const playback = flows.playback
-    const event = playback.event
-    const labPulse = playback.motion === 'reduced'
-      ? 0.5
-      : Math.round(playback.eventProgress * 60) / 60
-    const key = [
-      labInspect ? 'inspect' : 'hidden',
-      playback.motion,
-      event?.id ?? '',
-      String(labPulse),
-    ].join('|')
-    if (key === labProjectionKey) return
-    labProjectionKey = key
-    const projection = projectCityLabs(
-      event,
-      labInspect,
-      playback.motion === 'reduced',
-      labPulse,
-    )
-    city.transactionLab.update(projection.transaction)
-    city.lockLab.update(projection.lock)
-    city.raftLab.update(projection.raft)
-    city.protocolLab.update(projection.protocol)
-    city.gcStorageLab.update(projection.gcStorage)
-    city.tiflashMppLab.update(projection.tiflashMpp)
   }
 
   function setTheme(next: CityTheme): void {
@@ -297,6 +282,15 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     resize()
   }
 
+  function onScrollKey(event: KeyboardEvent): void {
+    const target = event.target
+    if (!running || event.defaultPrevented || !(target instanceof HTMLElement) ||
+        target.tabIndex < 0 || target === renderer.domElement) return
+    const now = performance.now()
+    const delay = cityScrollDelay(Math.max(lastFrameMs, now - lastTime), event.key, target)
+    if (delay > 0) nextFrameAt = Math.max(nextFrameAt, now + delay)
+  }
+
   function frame(time: number): void {
     if (!running || disposed) return
     const startedAt = performance.now()
@@ -304,6 +298,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       raf = window.requestAnimationFrame(frame)
       return
     }
+    lastFrameMs = lastTime === 0 ? 0 : time - lastTime
     const delta = lastTime === 0 ? 1 / 60 : Math.min(0.05, Math.max(0, (time - lastTime) / 1000))
     lastTime = time
     controls.update(delta)
@@ -312,7 +307,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     camera.updateMatrixWorld()
     city.updateVisuals(motionPreference.matches ? 0 : delta)
     flows.update(delta)
-    syncDetailedLabs()
+    syncDetailedLabs(flows.playback, labInspect)
     syncNetworkEmphasis()
     audio.update(flows.activity)
     picker.update()
@@ -332,7 +327,6 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     if (state.tick !== lastStateTick || traceChanged) {
       lastStateTick = state.tick
       city.updateState(state)
-      rendering.invalidateShadows()
     }
     /*
      * Model pause and trace presentation pause are intentionally separate.
@@ -347,7 +341,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       lastTrace = null
       flows.stop()
     }
-    syncDetailedLabs()
+    syncDetailedLabs(flows.playback, labInspect)
     syncNetworkEmphasis()
   }
 
@@ -362,6 +356,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     if (running || disposed) return
     running = true
     lastTime = 0
+    lastFrameMs = 0
     nextFrameAt = 0
     raf = window.requestAnimationFrame(frame)
   }
@@ -377,6 +372,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize)
   resizeObserver?.observe(container)
   window.addEventListener('resize', resize)
+  container.addEventListener('keydown', onScrollKey)
   resize()
   setTheme(theme)
   if (options.autoStart !== false) start()
@@ -400,14 +396,12 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     setLabInspect(enabled: boolean): void {
       if (labInspect === enabled) return
       labInspect = enabled
-      labProjectionKey = ''
-      syncDetailedLabs()
+      syncDetailedLabs(flows.playback, labInspect)
     },
     setTransactionLabInspect(enabled: boolean): void {
       if (labInspect === enabled) return
       labInspect = enabled
-      labProjectionKey = ''
-      syncDetailedLabs()
+      syncDetailedLabs(flows.playback, labInspect)
     },
     setHudExpanded(expanded: boolean): void {
       if (hudExpanded === expanded) return
@@ -426,6 +420,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       disposed = true
       resizeObserver?.disconnect()
       window.removeEventListener('resize', resize)
+      container.removeEventListener('keydown', onScrollKey)
       audio.dispose()
       labels.dispose()
       picker.dispose()

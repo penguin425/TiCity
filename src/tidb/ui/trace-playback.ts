@@ -217,7 +217,11 @@ export function createTracePlaybackDock(
   let railIndex = Number.NaN
   let railPhase: TracePlaybackPhase | null = null
   let railAtEnd = false
-  let announcementKey = ''
+  let rendered: TraceFlowPlayback | null = null
+  let lastElapsedMs = Number.NaN
+  let lastHold = Number.NaN
+  let lastOverall = Number.NaN
+  let lastEventPercent = Number.NaN
   let inspectorReceipt: TraceReceipt | null = null
   let inspectorIndex: TraceInspectionIndex | undefined
   let inspectorKey = ''
@@ -477,8 +481,9 @@ export function createTracePlaybackDock(
     const copy = COPY[locale]
     const total = entries.length
     for (const entry of entries) {
-      const eventCopy = traceEventCopy(entry.event, locale)
       const state = railState(entry.index, currentIndex, playbackPhase, atEnd)
+      if (entry.root.dataset.state === state) continue
+      const eventCopy = traceEventCopy(entry.event, locale)
       entry.root.className = `tidb-trace-playback__tick is-${state}`
       entry.root.dataset.state = state
       entry.symbol.textContent = railSymbol(state, entry.event.status)
@@ -506,8 +511,40 @@ export function createTracePlaybackDock(
     const eventValue = clamp(playback.eventProgress, 0, 1)
     const overallPercent = Math.round(overall * 100)
     const eventPercent = Math.round(eventValue * 100)
+    // The engine updates its playback object in place. Compare the rendered
+    // fields, including receipt identity because each scenario reuses event IDs.
+    const eventChanged = railReceipt !== receipt || railLocale !== locale ||
+      rendered?.event !== playback.event || rendered?.currentIndex !== playback.currentIndex ||
+      rendered?.total !== playback.total
+    if (lastElapsedMs !== playback.elapsedMs) {
+      lastElapsedMs = playback.elapsedMs
+      root.dataset.elapsedMs = String(Math.max(0, lastElapsedMs))
+    }
+    if (lastHold !== playback.holdProgress) {
+      lastHold = playback.holdProgress
+      root.dataset.holdProgress = String(clamp(lastHold, 0, 1))
+    }
+    const percentChanged = Math.round(lastOverall * 100) !== overallPercent
+    if (lastOverall !== overall) {
+      lastOverall = overall
+      progress.setAttribute('value', String(overall))
+    }
+    if (percentChanged) root.style.setProperty('--trace-overall-progress', `${overallPercent}%`)
+    if (percentChanged || eventChanged) {
+      progress.setAttribute('aria-valuetext', `${item} / ${total} · ${overallPercent}%`)
+    }
+    if (lastEventPercent !== eventPercent) {
+      lastEventPercent = eventPercent
+      root.style.setProperty('--trace-event-progress', `${eventPercent}%`)
+      eventProgress.setAttribute('aria-valuenow', String(eventPercent))
+    }
+
+    if (!eventChanged && rendered &&
+      rendered.phase === playback.phase && rendered.iteration === playback.iteration &&
+      rendered.motion === playback.motion && rendered.atEnd === playback.atEnd &&
+      rendered.looping === playback.looping && rendered.durationMs === playback.durationMs) return
+    rendered = { ...playback }
     const hasTrace = receiptTotal > 0
-    const eventCopy = event ? traceEventCopy(event, locale) : null
     const nextInspectorKey = `${locale}:${event?.id ?? ''}`
     if (inspectorReceipt !== receipt || inspectorKey !== nextInspectorKey) {
       const prior = inspectorSlot.querySelector('details')
@@ -532,14 +569,10 @@ export function createTracePlaybackDock(
     root.dataset.atEnd = String(playback.atEnd)
     root.dataset.looping = String(playback.looping)
     root.dataset.iteration = String(playback.iteration)
-    root.dataset.holdProgress = String(clamp(playback.holdProgress, 0, 1))
-    root.dataset.elapsedMs = String(Math.max(0, playback.elapsedMs))
     root.dataset.durationMs = String(Math.max(0, playback.durationMs))
     root.dataset.presentationDurationMs = String(Math.max(0, playback.durationMs))
     setData(root, 'currentDomain', event?.domain ?? null)
     setData(root, 'currentStatus', event?.status ?? null)
-    root.style.setProperty('--trace-overall-progress', `${overallPercent}%`)
-    root.style.setProperty('--trace-event-progress', `${eventPercent}%`)
     root.style.setProperty(
       '--trace-color',
       event ? DOMAIN_COLORS[event.domain] : 'var(--city-cyan)',
@@ -559,25 +592,13 @@ export function createTracePlaybackDock(
     status.textContent = event ? copy.status[event.status] : copy.phase[playback.phase]
     status.dataset.traceStatus = event?.status ?? playback.phase
 
-    progress.max = 1
-    progress.value = overall
-    progress.setAttribute('max', '1')
-    progress.setAttribute('value', String(overall))
     progress.setAttribute('aria-label', copy.progress)
-    progress.setAttribute(
-      'aria-valuetext',
-      `${item} / ${total} · ${overallPercent}%`,
-    )
     eventProgress.setAttribute('aria-label', copy.eventProgress)
-    eventProgress.setAttribute('aria-valuenow', String(eventPercent))
 
     current.setAttribute('aria-live', playback.iteration > 1 ? 'off' : 'polite')
-    const nextAnnouncementKey =
-      `${locale}:${playback.phase}:${currentIndex}:${event?.id ?? 'none'}`
-    if (announcementKey !== nextAnnouncementKey) {
-      announcementKey = nextAnnouncementKey
+    if (eventChanged) {
       label.textContent = event
-        ? eventCopy?.label ?? copy.ready
+        ? traceEventCopy(event, locale).label
         : hasTrace
           ? copy.ready
           : copy.empty
@@ -664,8 +685,6 @@ export function createTracePlaybackDock(
     setLocale(next): void {
       if (disposed || next === locale) return
       locale = next
-      announcementKey = ''
-      railLocale = null
       render(latestPlayback ?? idlePlayback, latestReceipt)
     },
     dispose(): void {
@@ -680,6 +699,8 @@ export function createTracePlaybackDock(
       inspectorSlot.removeEventListener('pointerdown', onInspectInteraction)
       inspectorSlot.removeEventListener('click', onInspectInteraction)
       entries = []
+      rendered = null
+      railReceipt = null
       latestPlayback = null
       latestReceipt = null
       inspectorReceipt = null

@@ -23,8 +23,8 @@ Choose **TiDB Fresh** (white, aqua and TiDB red) or the existing **Classic** pal
 The City dashboard shows background SQL and commit rates, Raft entries, healthy Regions, GC backlog and TiFlash model lag with bounded model-time sparklines. Use **Show metrics / Hide metrics** to choose the display; narrow or short screens start collapsed. See the [dashboard guide](docs/DASHBOARD.md) for each metric and the reset/pause boundaries.
 
 > [!IMPORTANT]
-> TiCity v0.14.1 targets the TiDB v8.5 LTS
-> line as a static, offline model and includes the model-9 TiFlash/MPP Lab.
+> TiCity v0.15.0 targets the TiDB v8.5 LTS
+> line as a static, offline model and includes the model-10 TiFlash/MPP Lab.
 > TiCity does not execute SQL or return real data or invented result rows. A
 > single SQL statement entered by the user is classified entirely in the
 > browser, and only a modeled route and explanation are generated.
@@ -66,7 +66,7 @@ source evidence and the boundaries of these teaching fixtures.
 - Client-response boundaries that leave no 1PC cleanup, both Async Commit
   Regions for background commit-record resolution, and the regular 2PC
   secondary for background commit
-- A model-9 GC/Storage Lab that expands one 45-event immutable
+- A model-10 GC/Storage Lab that expands one 45-event immutable
   receipt into two GC rounds: an active transaction first caps the candidate
   at global `minStartTS - 1`, then an explicit fixture boundary completes that
   transaction and lets the second candidate advance
@@ -78,7 +78,7 @@ source evidence and the boundaries of these teaching fixtures.
   the default Compaction Filter path with retained Put anchors
 - Logical MVCC chains counted once rather than multiplied by three replicas,
   including a Delete-chain example and long-value cleanup in DEFAULT CF
-- A model-9 TiFlash/MPP Lab that expands one 57-event immutable receipt from
+- A model-10 TiFlash/MPP Lab that expands one 57-event immutable receipt from
   persistent Region learner replication through per-Region snapshot gates and
   ephemeral MPP Exchange to the distinct TiDB root
 - Three selected learner projections for Regions 24–26 across two
@@ -228,7 +228,7 @@ line-level references.
 
 ![TiCity GC/Storage Lab at the first-round Compaction Filter event](docs/gc-storage-lab.png)
 
-Open the TiFlash/MPP Lab at the same exact model-9 event in
+Open the TiFlash/MPP Lab at the same exact model-10 event in
 [City](https://penguin425.github.io/TiCity/?scenario=tiflash-mpp&event=trace-1-event-37),
 [Machine](https://penguin425.github.io/TiCity/machine/?scenario=tiflash-mpp&event=trace-1-event-37),
 or [Diagnose](https://penguin425.github.io/TiCity/diagnose/?scenario=tiflash-mpp&event=trace-1-event-37).
@@ -302,6 +302,11 @@ npm run build
 npm run preview
 ```
 
+The development server listens on `127.0.0.1` by default. Production builds
+apply a content security policy to all three pages. The editor rejects the
+entire change when SQL would exceed 64 KiB in UTF-8. Links from a Workbench
+receipt open guided examples without carrying the submitted query.
+
 The generated `dist/` directory is a self-contained static site. TiCity uses
 no analytics services or cookies and makes no requests to external APIs or
 live clusters. Free-form SQL remains in memory and is neither persisted nor
@@ -333,7 +338,7 @@ src/tidb/
   separately from the model's deterministic 13-tick elapsed value and
   candidate policy. PD is observer/routing-only, and the retry remains inside
   TiDB as the same logical Region request with no application retry.
-- In the model-9 Protocol Lab, 1PC, Async Commit, and regular 2PC are three
+- In the model-10 Protocol Lab, 1PC, Async Commit, and regular 2PC are three
   independent representative fixtures. Their event durations and sequential
   display order are not a latency comparison. `start_ts` and `latest_ts` come
   from modeled PD TSO calls, the 1PC timestamp comes from the TiKV result, the
@@ -343,7 +348,7 @@ src/tidb/
   per-Region Raft mutation chains. Each chain independently shows propose,
   two-voter persistence, 2-of-3 commit, and apply before its conceptual MVCC
   state changes.
-- In the model-9 GC/Storage Lab, all 45 events carry one deeply
+- In the model-10 GC/Storage Lab, all 45 events carry one deeply
   frozen `gcLab` post-event snapshot. City, Machine, and Diagnose project that
   same selected snapshot. The first safe point is capped to
   `globalMinStartTS - 1`; service-point selection, `mysql.tidb` staging,
@@ -353,7 +358,7 @@ src/tidb/
   classic raftstore-v1 fixture. ResolveLock's internal Raft detail, raftstore-v2
   Delete Range behavior, compaction scheduling/timing, actual SST layout,
   physical bytes, and Raft log GC are not modeled.
-- In the model-9 TiFlash/MPP Lab, all 57 events carry one deeply frozen
+- In the model-10 TiFlash/MPP Lab, all 57 events carry one deeply frozen
   `tiflashMppLab` post-event snapshot. The three selected Region learners span
   two scenario-local TiFlash Stores. Persistent learner replication remains
   separate from six ephemeral Exchange tunnels; two fragments and four
@@ -363,10 +368,9 @@ src/tidb/
   ReadIndex at the local learner applied index. The baseline is a declared
   successful fixture with zero retries and no TiKV fallback, not a general
   retry or fallback guarantee.
-- The initial 36 Regions are representative educational values. Additional
-  Regions created by splits appear in the 2D diagnostics, while the 3D City
-  retains 36 stable Region slots. This does not reproduce the scale or timing
-  of a live cluster.
+- The initial 36 Regions are representative educational values. Background
+  work can split one Region per tick up to 512 logical Regions. The City
+  dashboard counts all Regions while the 3D view retains 36 stable slots.
 
 Detailed mechanism-level projections in v0.9 apply to six scenarios. The
 cross-Region transaction expands transaction 2PC, per-Region Raft, and

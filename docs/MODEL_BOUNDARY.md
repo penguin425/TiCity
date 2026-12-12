@@ -1,6 +1,6 @@
 # TiCity model boundary
 
-TiCity v0.12.0 model-9 targets the **TiDB v8.5 LTS** line and pins mechanism
+TiCity v0.15.0 model-10 targets the **TiDB v8.5 LTS** line and pins mechanism
 details to TiDB v8.5.0 source commit
 `d13e52ed6e22cc5789bed7c64c861578cd2ed55b`, TiKV v8.5.0 source commit
 `a2c58c94f89cbb410e66d8f85c236308d6fc64f0`, client-go commit
@@ -13,6 +13,38 @@ visible claims are architectural, which values are deliberately
 representative, and which capabilities are not implemented. TiCity is a
 deterministic educational model, not a TiDB emulator or a live-cluster
 observation tool.
+
+## v0.15 event time and background work
+
+- A guided run captures its own state after setup, before the first event.
+  Diagnose combines that state with the selected immutable snapshot or the
+  closest earlier one. An event without any prior snapshot shows the setup
+  state. Only final views may consult the completed model. A missing counter
+  is shown as unknown. Machine and City links carry guided event IDs only.
+- TiFlash gates on the slow path require both the returned ReadIndex and the
+  matching learner apply. The learner stream can proceed independently of the
+  query. See the [TiFlash v8.5.0 learner worker](https://github.com/pingcap/tiflash/blob/6e12ba23c70f358f2ffbee837feac24118a3e988/dbms/src/Storages/KVStore/Read/LearnerReadWorker.cpp#L353-L419).
+- Compact writes resolve an available, current leader and establish quorum
+  before a successful mutation. Workbench routing uses fixed synthetic
+  sample keys per table and the current [Region ranges](https://github.com/pingcap/docs/blob/release-8.5/tidb-storage.md#L65-L71).
+  It never extracts a key from a SQL literal. A background tick may commit
+  one split of a written Region up to a total of 512 logical Regions.
+  The 3D overview keeps its original 36 slots. These limits are teaching
+  choices, independent of TiDB's scheduler and split timing.
+- Eligible background mutations enter the [asynchronous learner](https://github.com/pingcap/docs/blob/release-8.5/tiflash/tiflash-overview.md#L55-L66)
+  queue. Lag is the age of the oldest unapplied batch. Compact GC models one
+  obsolete predecessor per mutation. It waits until the latest replacement
+  timestamp in a bucket is strictly below the [safe point](https://github.com/pingcap/docs/blob/release-8.5/garbage-collection-overview.md#L43-L47).
+  Each FIFO retains at most 4,096 batches. Merging adjacent batches under
+  pressure can delay application or collection. The detailed guided GC and
+  MPP labs have independent synthetic fixtures.
+- The clock carries fractional ticks between calls. For bounded synchronous
+  work the API rejects updates over one million ticks or five million
+  background statements. It also rejects custom steps that
+  would allow over one million statements per tick at maximum QPS.
+  `ReplaySpec` summarizes the route, policy and latency. Reproduction needs
+  the original state, controls, fixed steps and request as well. SQL and
+  literals stay out of the receipt, links and storage.
 
 ## v0.12 precision and inspection
 
@@ -89,7 +121,7 @@ table-level replica and lets the cost-based optimizer choose TiKV, TiFlash, or
 both; an aggregate is not automatically a TiFlash query.
 
 The default city topology still has one overview TiFlash building. The
-model-9 TiFlash/MPP Lab is a separate, scenario-local two-Store teaching
+model-10 TiFlash/MPP Lab is a separate, scenario-local two-Store teaching
 fixture so it can show Store-address grouping with opaque Store tokens and a
 real all-to-all HashPartition shape. Its three Region assignments, two
 fragments, four tasks, six tunnels, synthetic indexes, row/block/packet
@@ -246,7 +278,7 @@ over that receipt; they do not resend the request, rerun the election, or
 choose a different winner. The snapshots retain no SQL text, literal, key,
 value, or result row and have `MODEL / SIMULATED` provenance.
 
-The model-9 `commit-protocols` scenario is a fourth mechanism-level vertical
+The model-10 `commit-protocols` scenario is a fourth mechanism-level vertical
 slice. Its single immutable 75-event receipt contains three independent,
 representative optimistic global transactions in a fixed teaching order. The
 lanes compare protocol message and state-transition shape; they are not three
@@ -314,7 +346,7 @@ identifiers, and modeled timestamps. It contains no SQL text, literal, real
 key, secondary-key list, value, result row, digest, packet, or live-cluster
 observation.
 
-The model-9 `gc-safe-point` scenario is a fifth mechanism-level vertical
+The model-10 `gc-safe-point` scenario is a fifth mechanism-level vertical
 slice. Its single immutable 45-event receipt contains two
 deterministic coordinator and storage rounds. It is not a trace captured from
 a cluster, a full GC-worker emulator, a timing benchmark, or an execution of
@@ -392,7 +424,7 @@ and visibly synthetic transaction, lock, range, chain, and version IDs. It
 contains no SQL text, literal, real or encoded key, key range, row value,
 result row, packet, SST content, or live-cluster observation.
 
-The model-9 `tiflash-mpp` scenario is a sixth mechanism-level vertical slice.
+The model-10 `tiflash-mpp` scenario is a sixth mechanism-level vertical slice.
 Its immutable 57-event receipt deliberately begins with a fixed steady-state
 learner backlog, not a client write and not initial replica creation. Three
 TiKV Region commits are forwarded through the proxy as ordinary learner

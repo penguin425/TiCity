@@ -27,12 +27,12 @@ activate it. Both palettes and day/night themes are supported.
 Every value is visibly labelled **MODEL / SIMULATED**. These are read-only
 projections of TiCity's educational state, not live-cluster measurements or
 benchmark results. Opening or closing the dashboard does not alter the model,
-receipt, trace playback or renderer. The model remains `tidb-v8.5-model-9`.
+receipt, trace playback or renderer. The model version is `tidb-v8.5-model-10`.
 
 すべての値は **MODEL / SIMULATED** として表示します。学習用モデルの状態を
 読み取った値であり、実クラスタの監視値やベンチマークではありません。
 ダッシュボードの開閉ではモデル、receipt、trace再生、rendererを変更しません。
-モデルのバージョンは `tidb-v8.5-model-9` のままです。
+モデルのバージョンは `tidb-v8.5-model-10` です。
 
 | Metric / 指標 | Meaning / 意味 |
 | --- | --- |
@@ -42,6 +42,16 @@ receipt, trace playback or renderer. The model remains `tidb-v8.5-model-9`.
 | Healthy Regions / 正常なRegion | Current healthy Region count / total Region count. Degraded and unavailable Regions are excluded from the numerator. 現在の正常Region数 / 全Region数。degradedとunavailableは正常数に含めません。 |
 | GC backlog · versions / バージョン | Current `gc.backlog` version count. It is not PostgreSQL dirty buffers, disk bytes or every pending storage-maintenance operation. 現在のGC待機version数。PostgreSQLのdirty buffer、disk byte量、storage保守処理全体の待機数とは別です。 |
 | TiFlash lag · model s / モデル秒 | Current `tiflash.lagSeconds`, or **—** when TiFlash is unavailable. TiFlash is a learner; this value does not describe TiKV voter quorum or readiness for a particular snapshot. 現在のTiFlashモデル遅延。未利用時は **—**。TiKV voterのquorumや特定snapshotのread readinessを表す値ではありません。 |
+
+TiFlash lag measures the age of the oldest pending batch. Idle time before a
+write contributes no lag. Compact GC counts synthetic obsolete versions and
+waits for the replacement commits to precede the safe point. Grouping batches
+under memory pressure may delay either operation.
+
+TiFlash 遅延は未適用の最古のバッチが待った時間です。書き込み前のアイドル時間は
+含めません。簡略化した GC では、置換後のコミットが safe point より古くなるまで
+旧バージョンを保持します。キューが上限に近づくと隣接バッチをまとめるため、
+適用や回収が遅れることがあります。
 
 The first three values use counter differences over **up to five observed model
 seconds**, with the actual interval shown beneath each value. A synchronous

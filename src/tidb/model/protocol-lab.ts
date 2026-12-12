@@ -23,6 +23,7 @@ export type ProtocolLabDelta = Extract<
     kind:
       | 'protocol_lab_focus'
       | 'protocol_lane_stage'
+      | 'protocol_region_dispatch'
       | 'protocol_timestamp'
       | 'protocol_region_raft'
       | 'protocol_client_response'
@@ -591,6 +592,7 @@ export function isProtocolLabDelta(
 ): delta is ProtocolLabDelta {
   return delta.kind === 'protocol_lab_focus' ||
     delta.kind === 'protocol_lane_stage' ||
+    delta.kind === 'protocol_region_dispatch' ||
     delta.kind === 'protocol_timestamp' ||
     delta.kind === 'protocol_region_raft' ||
     delta.kind === 'protocol_client_response' ||
@@ -617,6 +619,24 @@ export function reduceProtocolLabState(
       )
       validateLaneTransition(lane, delta.to)
       return { ...lane, stage: delta.to }
+    })
+  } else if (delta.kind === 'protocol_region_dispatch') {
+    // Any sibling can dispatch first. Enter the shared stage once, regardless
+    // of the presentation order of the two independent Region requests.
+    next = replaceLane(current, delta.laneId, (lane) => {
+      const region = regionById(lane, delta.regionId)
+      const prewrite = delta.operation === 'prewrite'
+      if (prewrite) {
+        invariant(region.raft.stage === 'idle', 'Prewrite dispatch must precede a Region proposal')
+      } else {
+        invariant(lane.protocol === 'async_commit' && lane.clientResponded &&
+          region.raft.stage === 'applied' && region.mvcc.lockCf === 'prewrite',
+        'Background dispatch requires the Async response and a prewritten Region')
+      }
+      const stage = prewrite ? 'prewriting' : 'background'
+      if (lane.stage === stage) return lane
+      validateLaneTransition(lane, stage)
+      return { ...lane, stage }
     })
   } else if (delta.kind === 'protocol_timestamp') {
     next = replaceLane(current, delta.laneId, (lane) => {

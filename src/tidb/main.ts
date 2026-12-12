@@ -3,7 +3,7 @@
 
 import './app.css'
 
-import { createTiDBSimulation } from './model'
+import { createTiDBSimulation, TIDB_SCENARIOS } from './model'
 import type {
   ScenarioId,
   SqlSubmission,
@@ -42,17 +42,6 @@ import { createTiDBWorld, type WorldHandle } from './world'
 import type { CityComponent } from './world/city'
 import { CITY_ORBIT, type CityMovementInput, type CityViewMode } from './engine/camera'
 
-const SCENARIOS: readonly ScenarioId[] = [
-  'point-read',
-  'cross-region-transaction',
-  'optimistic-conflict',
-  'lock-deadlock',
-  'commit-protocols',
-  'hotspot-split',
-  'tikv-failover',
-  'gc-safe-point',
-  'tiflash-mpp',
-]
 const NO_ACTIVE_TRACE_EVENTS: readonly string[] = Object.freeze([])
 const DASHBOARD_STORAGE_KEY = 'ticity:dashboard-expanded'
 
@@ -92,9 +81,7 @@ declare global {
 
 function initialScenario(): ScenarioId {
   const value = new URLSearchParams(location.search).get('scenario')
-  return SCENARIOS.includes(value as ScenarioId)
-    ? value as ScenarioId
-    : 'point-read'
+  return TIDB_SCENARIOS.find(({ id }) => id === value)?.id ?? 'point-read'
 }
 
 type DetailLab =
@@ -134,12 +121,12 @@ function detailLabForTrace(trace: TraceReceipt | null): DetailLab | null {
 
 function surfaceHref(
   surface: 'machine' | 'diagnose',
-  scenario: ScenarioId,
+  scenario: ScenarioId | null,
   eventId: string | null,
   locale: Locale,
 ): string {
   const params = new URLSearchParams({
-    scenario,
+    ...(scenario && { scenario }),
     lang: locale,
     theme: document.documentElement.dataset.theme === 'night' ? 'night' : 'day',
     appearance: document.documentElement.dataset.appearance === 'classic' ? 'classic' : 'tidb',
@@ -417,7 +404,7 @@ function boot(): void {
   const simulation = createTiDBSimulation({ seed: 425 })
   const bootScenario = initialScenario()
   let currentTrace: TraceReceipt | null = simulation.runScenario(bootScenario)
-  let currentScenario: ScenarioId = currentTrace.scenarioId ?? bootScenario
+  let guidedScenario: ScenarioId | null = bootScenario
   const requestedEventId = new URLSearchParams(location.search).get('event')
   const initialEventId = requestedEventId !== null &&
     currentTrace.events.some((event) => event.id === requestedEventId)
@@ -550,6 +537,7 @@ function boot(): void {
   const setPlayback = (mode: TiCityState['playback']): void => {
     updateDashboard()
     simulation.setPlayback(mode)
+    cityUi.syncControls()
     world?.shell.flows.setPaused(mode === 'step')
     updateDashboard()
   }
@@ -560,6 +548,7 @@ function boot(): void {
   ): void => {
     updateDashboard()
     simulation.setControl(key, value)
+    cityUi.syncControls()
     if (key === 'paused') world?.shell.flows.setPaused(Boolean(value))
     updateDashboard()
   }
@@ -700,30 +689,34 @@ function boot(): void {
   uiHost.id = 'tidb-control-panel'
 
   let surfaceLinkKey = ''
-  const syncSurfaceLinks = (eventId: string | null): void => {
-    const nextKey = `${currentScenario}|${eventId ?? ''}|${locale}`
+  const syncSurfaceLinks = (traceEventId: string | null): void => {
+    // Workbench receipts are local and cannot be reconstructed on another page.
+    const eventId = guidedScenario ? traceEventId : null
+    const nextKey = `${guidedScenario}|${eventId ?? ''}|${locale}`
     if (nextKey === surfaceLinkKey) return
     surfaceLinkKey = nextKey
-    navigation.setTraceContext(currentScenario, eventId)
-    uiHost.querySelector<HTMLAnchorElement>('[data-nav="machine"]')?.setAttribute(
-      'href',
-      surfaceHref('machine', currentScenario, eventId, locale),
-    )
-    uiHost.querySelector<HTMLAnchorElement>('[data-nav="diagnose"]')?.setAttribute(
-      'href',
-      surfaceHref('diagnose', currentScenario, eventId, locale),
-    )
+    navigation.setTraceContext(guidedScenario, eventId)
+    for (const surface of ['machine', 'diagnose'] as const) {
+      const selector = `[data-nav="${surface}"]`
+      const panelLink = uiHost.querySelector<HTMLAnchorElement>(selector)
+      if (panelLink) panelLink.href = surfaceHref(surface, guidedScenario, eventId, locale)
+      for (const link of [panelLink, navigation.root.querySelector<HTMLAnchorElement>(selector)]) {
+        if (!link) continue
+        if (guidedScenario) {
+          link.removeAttribute('title')
+          link.removeAttribute('aria-description')
+        } else {
+          link.title = CATALOG[locale].navigation.openGuide
+          link.setAttribute('aria-description', link.title)
+        }
+      }
+    }
   }
 
-  const applyReceipt = (candidate: unknown): void => {
-    if (
-      candidate &&
-      typeof candidate === 'object' &&
-      'events' in candidate &&
-      'id' in candidate
-    ) {
-      currentTrace = candidate as TraceReceipt
-      currentScenario = currentTrace.scenarioId ?? currentScenario
+  const applyReceipt = (receipt: TraceReceipt | null, guide: ScenarioId | null = null): void => {
+    if (receipt) {
+      currentTrace = receipt
+      guidedScenario = guide
       activeLab = detailLabForTrace(currentTrace)
       layout.dataset.activeLab = activeLab ?? 'none'
       traceRevision++
@@ -738,7 +731,8 @@ function boot(): void {
   const runScenario = (id: ScenarioId): TraceReceipt => {
     dashboardMetrics.reset()
     const receipt = simulation.runScenario(id)
-    applyReceipt(receipt)
+    cityUi.syncControls()
+    applyReceipt(receipt, id)
     return receipt
   }
 
@@ -761,7 +755,6 @@ function boot(): void {
       setPlayback,
     },
     analyzeSql: submitSql,
-    onReceipt: applyReceipt,
     onRunScenario: runScenario,
     onSetControl: setControl,
     onSetPlayback: setPlayback,
@@ -825,8 +818,8 @@ function boot(): void {
         }
       })
     },
-    machineHref: surfaceHref('machine', currentScenario, initialEventId, locale),
-    diagnoseHref: surfaceHref('diagnose', currentScenario, initialEventId, locale),
+    machineHref: surfaceHref('machine', guidedScenario, initialEventId, locale),
+    diagnoseHref: surfaceHref('diagnose', guidedScenario, initialEventId, locale),
     githubHref: 'https://github.com/penguin425/TiCity/',
   })
 
@@ -874,9 +867,10 @@ function boot(): void {
   let last = performance.now()
   let lastStatus = 0
   let labPanelKey = ''
+  let suspended = false
   let animationFrame = 0
   const frame = (now: number) => {
-    if (disposed) return
+    if (disposed || suspended) return
     const deltaSeconds = Math.min(0.25, Math.max(0, (now - last) / 1_000))
     last = now
     simulation.update(deltaSeconds)
@@ -885,7 +879,7 @@ function boot(): void {
     if (playback) {
       traceDock.update(playback, currentTrace)
       syncSurfaceLinks(playback.event?.id ?? null)
-      layout.dataset.traceState = playback.phase
+      if (layout.dataset.traceState !== playback.phase) layout.dataset.traceState = playback.phase
       const activeEventIds = playback.activeEventIds ?? NO_ACTIVE_TRACE_EVENTS
       const panelKey = [
         String(traceRevision),
@@ -970,6 +964,8 @@ function boot(): void {
 
   const reset = () => {
     simulation.reset()
+    guidedScenario = null
+    cityUi.syncControls()
     dashboardMetrics.reset()
     updateDashboard()
     currentTrace = null
@@ -986,6 +982,9 @@ function boot(): void {
     world?.update(simulation.state, null)
   }
   const publicModel: TiDBSimulationApi = {
+    get scenarioStartState() {
+      return deepFreezeSnapshot(simulation.scenarioStartState)
+    },
     get state(): TiCityState {
       return deepFreezeSnapshot(structuredClone(simulation.state))
     },
@@ -1024,9 +1023,32 @@ function boot(): void {
     reset,
   }
 
-  window.addEventListener('pagehide', () => {
-    disposed = true
+  let mutedBeforeCache = false
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (!event.persisted || disposed || !suspended) return
+    suspended = false
+    last = performance.now()
+    syncDashboardLayout()
+    world?.shell.resize()
+    world?.shell.audio.setMuted(mutedBeforeCache)
+    world?.shell.start()
+    animationFrame = requestAnimationFrame(frame)
+  }
+  const onPageHide = (event: PageTransitionEvent) => {
     cancelAnimationFrame(animationFrame)
+    if (event.persisted) {
+      if (suspended) return
+      mutedBeforeCache = world?.shell.audio.muted ?? false
+      // Back/forward cache keeps this document and its original listeners.
+      suspended = true
+      movementPad.release()
+      world?.shell.stop()
+      world?.shell.audio.setMuted(true)
+      return
+    }
+    disposed = true
+    window.removeEventListener('pageshow', onPageShow)
+    window.removeEventListener('pagehide', onPageHide)
     themeObserver.disconnect()
     dashboardLayoutObserver.disconnect()
     window.removeEventListener('resize', syncDashboardLayout)
@@ -1042,7 +1064,9 @@ function boot(): void {
     tiflashMppLabPanel.dispose()
     movementPad.dispose()
     world?.dispose()
-  }, { once: true })
+  }
+  window.addEventListener('pageshow', onPageShow)
+  window.addEventListener('pagehide', onPageHide)
 
   const skip = document.querySelector<HTMLElement>('.skip-link')
   if (skip) skip.textContent = copy[locale].skip

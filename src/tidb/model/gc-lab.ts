@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Pure model-9 GC/Storage Lab state. The reducer pins TiDB/TiKV v8.5.0's
+ * Pure model-10 GC/Storage Lab state. The reducer pins TiDB/TiKV v8.5.0's
  * default LEGACY Resolve Locks plus distributed safe-point and Compaction
  * Filter path. All identifiers and counts are synthetic teaching fixtures.
  */
@@ -850,6 +850,12 @@ export function reduceGcLabState(
       safePoint: { ...state.safePoint, published: delta.safePoint },
     }
   } else if (delta.kind === 'gc_store_safe_point') {
+    // The first observation can come from any Store after publication.
+    if (state.phase === 'publishing_safe_point') {
+      state = reduceGcLabState(state, {
+        kind: 'gc_phase', round: state.round, from: state.phase, to: 'tikv_observing',
+      })
+    }
     invariant(state.phase === 'tikv_observing', 'Store polling belongs to the observing fixture stage')
     invariant(delta.safePoint === state.safePoint.published, 'store observed unpublished value')
     next = {

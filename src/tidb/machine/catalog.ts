@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ScenarioId } from '../model/types'
+import { TIDB_SCENARIOS, type ScenarioId } from '../model'
 import type { Locale } from '../ui/catalog'
 
-export const MACHINE_SCENARIOS: readonly ScenarioId[] = [
-  'point-read',
-  'cross-region-transaction',
-  'optimistic-conflict',
-  'lock-deadlock',
-  'commit-protocols',
-  'hotspot-split',
-  'tikv-failover',
-  'gc-safe-point',
-  'tiflash-mpp',
-]
+export const MACHINE_SCENARIOS: readonly ScenarioId[] = TIDB_SCENARIOS.map(({ id }) => id)
 
 interface MachinePageCopy {
   scenario: string

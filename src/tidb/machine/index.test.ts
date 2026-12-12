@@ -14,7 +14,57 @@ import {
   resolveMachineEventIndex,
 } from './index'
 
+// The minimal test DOM dispatches only to the listener's own EventTarget.
+// Supply the original SVG hit target as a browser's bubbling event would.
+function dispatchMarker(
+  root: ReturnType<ReturnType<typeof installTestDom>['mount']>,
+  selector: string,
+  event = new Event('click'),
+): void {
+  const target = root.querySelector(selector)
+  expect(target).not.toBeNull()
+  Object.defineProperty(event, 'target', { value: target })
+  root.querySelector('.tidb-machine__frame')!.dispatchEvent(event)
+}
+
 describe('TiCity Machine replay', () => {
+  it('reuses SVG nodes and changes only the cursor and crossed states on seek', () => {
+    const dom = installTestDom()
+    const root = dom.mount('machine')
+    const ids: (string | undefined)[] = []
+    mountMachine(root as unknown as HTMLElement, {
+      locale: 'en',
+      receipt: {
+        id: 'timeline',
+        events: [
+          { id: 'a', at: 0, domain: 'sql', dependsOn: [] },
+          { id: 'b', at: 1, domain: 'kv', dependsOn: [] },
+          { id: 'c', at: 2, domain: 'raft', dependsOn: ['a', 'b'] },
+        ],
+      },
+      onSeek: (event) => { ids.push(event?.id) },
+    })
+    const svg = root.querySelector('.tidb-machine__svg')
+    const marker = root.querySelector('[data-event-id="c"]')
+    const cursor = root.querySelector('.tidb-machine__cursor')
+    const x = cursor?.getAttribute('x1')
+    const edges = root.querySelectorAll('[data-causal-from]')
+    expect(edges).toHaveLength(2)
+    root.querySelector('[data-action="step"]')!.click()
+    expect(root.querySelector('.tidb-machine__svg')).toBe(svg)
+    expect(root.querySelector('.tidb-machine__cursor')).toBe(cursor)
+    expect(cursor?.getAttribute('x1')).not.toBe(x)
+    dispatchMarker(root, '[data-event-id="c"] .tidb-machine__event-core')
+    expect(root.querySelector('[data-event-id="c"]')).toBe(marker)
+    expect(marker?.getAttribute('aria-current')).toBe('step')
+    expect(edges.every((edge) => edge.classList.contains('is-current'))).toBe(true)
+    root.querySelector('[data-action="reset"]')!.click()
+    expect(edges.every((edge) => edge.classList.contains('is-future'))).toBe(true)
+    expect(marker?.dataset.eventState).toBe('future')
+    expect(cursor?.getAttribute('x1')).toBe(x)
+    expect(ids).toEqual(['a', 'b', 'c', 'a'])
+  })
+
   it('draws TSO, transaction, Raft, KV, and TiFlash as separate lanes', () => {
     const dom = installTestDom()
     const root = dom.mount('machine')
@@ -218,9 +268,11 @@ describe('TiCity Machine replay', () => {
     const target = root.querySelector('[data-event-index="1"]')
     const keydown = new Event('keydown', { cancelable: true })
     Object.defineProperty(keydown, 'key', { value: 'Enter' })
-    target?.dispatchEvent(keydown)
+    dispatchMarker(root, '[data-event-index="1"]', keydown)
+    expect(keydown.defaultPrevented).toBe(true)
 
     const selected = root.querySelector('[data-event-index="1"]')
+    expect(selected).toBe(target)
     expect(selected?.getAttribute('aria-current')).toBe('step')
     expect((globalThis.document as unknown as { activeElement: unknown }).activeElement).toBe(selected)
     expect(root.textContent).toContain('現在のイベント')
@@ -956,8 +1008,7 @@ describe('TiCity Machine replay', () => {
     expect(root.querySelector('[data-event-id="protocol-event"]')
       ?.getAttribute('data-event-has-protocol-snapshot')).toBe('true')
 
-    root.querySelector('[data-event-id="protocol-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="protocol-event"]')
     expect(slot.hidden).toBe(false)
     expect(slot.getAttribute('aria-hidden')).toBe('false')
     expect(slot.querySelector('[data-protocol-lab-state="true"]')
@@ -966,8 +1017,7 @@ describe('TiCity Machine replay', () => {
       '[data-protocol-lane][data-protocol-stage="complete"]',
     )).toHaveLength(3)
 
-    root.querySelector('[data-event-id="plain-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="plain-event"]')
     expect(slot.hidden).toBe(true)
     expect(slot.getAttribute('aria-hidden')).toBe('true')
     expect(slot.children).toHaveLength(0)
@@ -1032,8 +1082,7 @@ describe('TiCity Machine replay', () => {
     expect(root.querySelector('[data-event-id="combined-semantic-event"]')
       ?.getAttribute('data-event-has-raft-snapshot')).toBe('true')
 
-    root.querySelector('[data-event-id="combined-semantic-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="combined-semantic-event"]')
     expect(lockSlot.hidden).toBe(false)
     expect(raftSlot.hidden).toBe(false)
     expect(lockSlot.getAttribute('aria-hidden')).toBe('false')
@@ -1262,20 +1311,18 @@ describe('TiCity Machine replay', () => {
     expect(root.querySelector('[data-event-id="gc-event"]')
       ?.getAttribute('data-event-has-gc-snapshot')).toBe('true')
 
-    root.querySelector('[data-event-id="gc-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="gc-event"]')
     expect(slot.hidden).toBe(false)
     expect(slot.getAttribute('aria-hidden')).toBe('false')
     expect(slot.querySelector('[data-gc-machine-state="true"]')).not.toBeNull()
 
-    root.querySelector('[data-event-id="plain-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="plain-event"]')
     expect(slot.hidden).toBe(true)
     expect(slot.getAttribute('aria-hidden')).toBe('true')
     expect(slot.children).toHaveLength(0)
   })
 
-  it('renders the exact model-9 TiFlash learner and MPP topology at event 37', () => {
+  it('renders the exact model-10 TiFlash learner and MPP topology at event 37', () => {
     const dom = installTestDom()
     const root = dom.mount('machine')
     const receipt = createTiDBSimulation({ seed: 425 })
@@ -1294,7 +1341,7 @@ describe('TiCity Machine replay', () => {
 
     const lab = root.querySelector('[data-tiflash-mpp-machine-state="true"]')
     expect(lab?.getAttribute('data-tiflash-mpp-event-id')).toBe(event.id)
-    expect(lab?.getAttribute('data-tiflash-mpp-model')).toBe('model-9')
+    expect(lab?.getAttribute('data-tiflash-mpp-model')).toBe('model-10')
     expect(root.querySelectorAll('[data-tiflash-learner-region]')).toHaveLength(3)
     expect(root.querySelectorAll('[data-mpp-fragment]')).toHaveLength(2)
     expect(root.querySelectorAll('[data-mpp-task]')).toHaveLength(4)
@@ -1364,14 +1411,12 @@ describe('TiCity Machine replay', () => {
     expect(root.querySelector('[data-event-id="tiflash-event"]')
       ?.getAttribute('data-event-has-tiflash-mpp-snapshot')).toBe('true')
 
-    root.querySelector('[data-event-id="tiflash-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="tiflash-event"]')
     expect(slot.hidden).toBe(false)
     expect(slot.querySelector('[data-tiflash-mpp-machine-state="true"]'))
       .not.toBeNull()
 
-    root.querySelector('[data-event-id="plain-event"]')
-      ?.dispatchEvent(new Event('click'))
+    dispatchMarker(root, '[data-event-id="plain-event"]')
     expect(slot.hidden).toBe(true)
     expect(slot.children).toHaveLength(0)
   })

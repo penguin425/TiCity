@@ -19,6 +19,10 @@ npm run build
 npm run test:e2e
 ```
 
+Browser tests build a fresh preview at port 4173. If it is busy, set
+`TICITY_PREVIEW_PORT` to a free port. Only set `TICITY_REUSE_PREVIEW=1`
+when you intend to test an existing local build. CI always builds its own.
+
 For architecture corrections, link to primary TiDB documentation or source and
 explain which model invariant changes. For visible work, include before/after
 screenshots in both day and night themes. Keep Japanese and English catalog keys

@@ -13,7 +13,8 @@ import type { CityMaterials, CityTheme } from './palette'
 
 export interface RegionPeers {
   readonly object: THREE.Group
-  updateState(state: TiCityState): void
+  /** True when the shadow-casting rack bodies changed shape. */
+  updateState(state: TiCityState): boolean
   setTheme(theme: CityTheme): void
   dispose(): void
 }
@@ -62,6 +63,11 @@ export function createRegionPeers(registry: CityRegistry, materials: CityMateria
   const leaders = instances(leaderGeometry, statusMaterial, count, 'tikv:peer-leader-marks')
   const faults = instances(detailGeometry, statusMaterial, count * 2, 'tikv:peer-fault-marks')
   const meshes = [bodies, roofs, vents, doors, doorRails, status, leaders, faults] as const
+  const markers = [status, leaders, faults] as const
+  const colored = [bodies, ...markers] as const
+  // One step is about a centimetre in world space. Never round the model itself.
+  const heatSteps = 1_000
+  const projectedHeat = new Uint16Array(TICITY_LAYOUT.regionCount)
   const components = new Array<CityComponent>(count)
   const locations = new Float32Array(count * 2)
   const matrix = new THREE.Matrix4()
@@ -72,7 +78,6 @@ export function createRegionPeers(registry: CityRegistry, materials: CityMateria
   const color = new THREE.Color()
   const semantic = new THREE.Color()
   let theme: CityTheme = 'night'
-  let latestState: TiCityState | null = null
   let disposed = false
 
   function setTransform(mesh: THREE.InstancedMesh, index: number,
@@ -84,16 +89,22 @@ export function createRegionPeers(registry: CityRegistry, materials: CityMateria
     mesh.setMatrixAt(index, matrix)
   }
 
-  function project(instance: number, heat: number, leader: boolean, unhealthy: boolean): void {
+  function paint(instance: number): void {
+    const domain = components[instance].domain
+    semantic.setHex(SEMANTIC_COLORS[theme][domain])
+    color.setHex(theme === 'night' ? 0x59727d : 0xaebbc0).lerp(semantic, domain === 'fault' ? 0.28 : 0.13)
+    bodies.setColorAt(instance, color)
+    for (let strip = 0; strip < 4; strip++) status.setColorAt(instance * 4 + strip, semantic)
+    leaders.setColorAt(instance, semantic)
+    for (let arm = 0; arm < 2; arm++) faults.setColorAt(instance * 2 + arm, semantic)
+  }
+
+  function projectBody(instance: number, stretch: number): void {
     const x = locations[instance * 2]
     const z = locations[instance * 2 + 1]
-    const stretch = 1 + heat
     const centerY = peerFootY + peerHeight / 2 * stretch
     const roofY = peerFootY + peerHeight * stretch
-    const domain = unhealthy ? 'fault' : leader ? 'raft' : 'kv'
-    semantic.setHex(SEMANTIC_COLORS[theme][domain])
-    color.setHex(theme === 'night' ? 0x59727d : 0xaebbc0).lerp(semantic, unhealthy ? 0.28 : 0.13)
-    bodies.setColorAt(instance, color)
+    components[instance].anchor.set(x, centerY, z)
     setTransform(bodies, instance, x, centerY, z, 1, stretch, 1)
     setTransform(roofs, instance, x, roofY + 0.28, z, peerWidth + 0.3, 0.56, peerDepth + 0.35)
     for (let vent = 0; vent < 3; vent++) {
@@ -111,36 +122,33 @@ export function createRegionPeers(registry: CityRegistry, materials: CityMateria
           0.22, (peerHeight - 0.96) * stretch, 0.22)
       }
     }
+  }
+
+  function projectMarkers(instance: number, stretch: number, leader: boolean, unhealthy: boolean): void {
+    const component = components[instance]
+    const { x, y: centerY, z } = component.anchor
+    const roofY = peerFootY + peerHeight * stretch
     for (let strip = 0; strip < 4; strip++) {
       const front = strip < 2 ? 1 : -1
       setTransform(status, instance * 4 + strip,
         x, centerY + (strip % 2 === 0 ? 1.6 : -1.6) * stretch, z + front * (peerDepth / 2 + 0.08),
         unhealthy ? 2.8 : 5.7, 0.52, 0.2)
-      status.setColorAt(instance * 4 + strip, semantic)
     }
     const leaderSize = leader && !unhealthy ? 1 : 0
     setTransform(leaders, instance, x, roofY + 1.5, z + 1.2, leaderSize, leaderSize, leaderSize)
-    leaders.setColorAt(instance, semantic)
     for (let arm = 0; arm < 2; arm++) {
       const faultSize = unhealthy ? 1 : 0
       setTransform(faults, instance * 2 + arm, x, roofY + 0.95, z,
         5.8 * faultSize, 0.4 * faultSize, 0.9 * faultSize, arm === 0 ? Math.PI / 4 : -Math.PI / 4)
-      faults.setColorAt(instance * 2 + arm, semantic)
     }
-    const component = components[instance]
-    component.anchor.set(x, centerY, z)
     component.peerRole = leader ? 'leader' : 'follower'
-    component.domain = domain
+    component.domain = unhealthy ? 'fault' : leader ? 'raft' : 'kv'
     component.role = unhealthy ? 'Unavailable Raft voter' : leader ? 'Raft leader voter' : 'Raft follower voter'
   }
 
-  function flush(): void {
-    for (const mesh of meshes) {
-      mesh.instanceMatrix.needsUpdate = true
+  function flushColors(): void {
+    for (const mesh of colored) {
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
-      // Heat can double the rack height. Recompute bounds only on model/theme
-      // projection, so frustum culling and selection cover its actual extent.
-      mesh.computeBoundingSphere()
     }
   }
 
@@ -159,17 +167,32 @@ export function createRegionPeers(registry: CityRegistry, materials: CityMateria
       }
       components[instance] = component
       registry.registerInstance(component)
-      project(instance, 0, store === region % TICITY_LAYOUT.tikvCount, false)
+      projectBody(instance, 1)
+      projectMarkers(instance, 1, store === region % TICITY_LAYOUT.tikvCount, false)
+      paint(instance)
     }
   }
-  flush()
+  for (const mesh of meshes) {
+    mesh.instanceMatrix.needsUpdate = true
+    // Conservative picking and culling bounds for all heat and role states.
+    // The roof rises by at most one rack height. A newly visible marker
+    // extends less than three units from its initially zero-size centre.
+    mesh.computeBoundingSphere()
+    mesh.boundingSphere!.radius += peerHeight + 3
+  }
+  flushColors()
 
-  function updateState(state: TiCityState): void {
-    latestState = state
+  function updateState(state: TiCityState): boolean {
+    let bodiesChanged = false
+    let rolesChanged = false
     for (const region of state.regions) {
       if (region.id < 0 || region.id >= TICITY_LAYOUT.regionCount) continue
       const leaderStore = region.leaderStoreId.charCodeAt(region.leaderStoreId.length - 1) - 49
-      const heat = Math.min(1, Math.max(0, region.hotScore / 100))
+      const heat = Math.round(Math.min(1, Math.max(0, region.hotScore / 100)) * heatSteps)
+      const stretch = 1 + heat / heatSteps
+      const heightChanged = projectedHeat[region.id] !== heat
+      projectedHeat[region.id] = heat
+      if (heightChanged) bodiesChanged = true
       for (let store = 0; store < TICITY_LAYOUT.tikvCount; store++) {
         let healthy = true
         for (const peer of region.peers) {
@@ -178,24 +201,35 @@ export function createRegionPeers(registry: CityRegistry, materials: CityMateria
             break
           }
         }
-        project(store * TICITY_LAYOUT.regionCount + region.id, heat, store === leaderStore,
-          region.health === 'unavailable' || !healthy)
+        const instance = store * TICITY_LAYOUT.regionCount + region.id
+        const component = components[instance]
+        const leader = store === leaderStore
+        const unhealthy = region.health === 'unavailable' || !healthy
+        const roleChanged = leader !== (component.peerRole === 'leader') ||
+          unhealthy !== (component.domain === 'fault')
+        if (!heightChanged && !roleChanged) continue
+        if (heightChanged) projectBody(instance, stretch)
+        projectMarkers(instance, stretch, leader, unhealthy)
+        if (roleChanged) {
+          rolesChanged = true
+          paint(instance)
+        }
       }
     }
-    flush()
+    if (bodiesChanged || rolesChanged) {
+      for (const mesh of bodiesChanged ? meshes : markers) mesh.instanceMatrix.needsUpdate = true
+      if (rolesChanged) flushColors()
+    }
+    return bodiesChanged
   }
 
   return {
     object, updateState,
     setTheme(next): void {
+      if (theme === next) return
       theme = next
-      if (latestState) updateState(latestState)
-      else {
-        for (let instance = 0; instance < count; instance++) {
-          project(instance, 0, components[instance].peerRole === 'leader', false)
-        }
-        flush()
-      }
+      for (let instance = 0; instance < count; instance++) paint(instance)
+      flushColors()
     },
     dispose(): void {
       if (disposed) return

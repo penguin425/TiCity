@@ -14,11 +14,12 @@ import {
   type Messages,
 } from './catalog'
 import { element } from './dom'
-import { CONTROL_COPY, createControlPanel } from './controls'
+import { CONTROL_COPY, createControlPanelHandle, type CityControlState, type ControlPanelHandle } from './controls'
 import { createLegalPanel, createModelBadge } from './legal'
 import {
   mountSqlWorkbench,
   type SqlAnalyzer,
+  type SqlWorkbenchHandle,
 } from './sql'
 import { installCityUiStyles } from './styles'
 import { TOUR_CHAPTERS, tourChapter } from './tour'
@@ -104,10 +105,7 @@ export {
 export { selectionCopy, type CitySelectionCopy } from './selection-copy'
 
 export interface CityUiSimulation {
-  readonly state?: {
-    readonly controls?: Partial<TiDBControls>
-    readonly playback?: PlaybackMode
-  }
+  readonly state?: CityControlState
   submitSql?: SqlAnalyzer
   runScenario?: (id: ScenarioId) => unknown
   setControl?: (key: keyof TiDBControls, value: TiDBControls[keyof TiDBControls]) => void
@@ -140,6 +138,7 @@ export interface CityUiHandle {
   setLocale(locale: Locale): void
   chapter(): number
   setChapter(index: number): void
+  syncControls(): void
   dispose(): void
 }
 
@@ -225,20 +224,27 @@ export function mountCityUi(root: HTMLElement, options: CityUiOptions): CityUiHa
   installCityUiStyles(root.ownerDocument ?? document)
   let locale = options.locale ?? resolveLocale(options.search, options.storage)
   let chapter = Math.max(0, Math.min(TOUR_CHAPTERS.length - 1, options.initialChapter ?? 0))
-  let currentSql = options.initialSql ?? ''
+  let sql: SqlWorkbenchHandle | undefined
+  let controls: ControlPanelHandle | null = null
   let disposed = false
 
   const analyzer = options.analyzeSql
     ?? options.simulation?.submitSql
     ?? unavailableAnalyzer(locale)
 
+  const syncControls = (): void => {
+    const state = options.simulation?.state
+    if (controls && state) controls.sync(state)
+  }
+
   const render = () => {
     if (disposed) return
     const sqlHost = element('div')
-    const sql = mountSqlWorkbench(sqlHost, {
+    sql = mountSqlWorkbench(sqlHost, {
       locale,
       analyzeSql: analyzer,
-      initialSql: currentSql,
+      initialSql: sql?.value() ?? options.initialSql,
+      initialRejected: sql?.rejected,
       onReceipt: options.onReceipt,
     })
     const tour = createTour(locale, chapter, (index) => {
@@ -246,14 +252,25 @@ export function mountCityUi(root: HTMLElement, options: CityUiOptions): CityUiHa
       options.onTourFocus?.(TOUR_CHAPTERS[index].focus)
     })
     const simulationState = options.simulation?.state
-    const controls = options.showControls === false
+    controls = options.showControls === false
       ? null
-      : createControlPanel(locale, {
+      : createControlPanelHandle(locale, {
+          scenario: simulationState?.scenario,
           controls: simulationState?.controls,
           playback: simulationState?.playback,
-          runScenario: options.onRunScenario ?? options.simulation?.runScenario,
-          setControl: options.onSetControl ?? options.simulation?.setControl,
-          setPlayback: options.onSetPlayback ?? options.simulation?.setPlayback,
+          runScenario: options.onRunScenario ?? ((id) => {
+            const receipt = options.simulation?.runScenario?.(id)
+            syncControls()
+            return receipt
+          }),
+          setControl: options.onSetControl ?? ((key, value) => {
+            options.simulation?.setControl?.(key, value)
+            syncControls()
+          }),
+          setPlayback: options.onSetPlayback ?? ((mode) => {
+            options.simulation?.setPlayback?.(mode)
+            syncControls()
+          }),
           onReceipt: options.onReceipt,
         })
 
@@ -272,7 +289,6 @@ export function mountCityUi(root: HTMLElement, options: CityUiOptions): CityUiHa
       })
       button.addEventListener('click', () => {
         if (choice === locale) return
-        currentSql = sql.value()
         chapter = tour.chapter()
         locale = choice
         persistLocale(locale, options.storage)
@@ -342,7 +358,7 @@ export function mountCityUi(root: HTMLElement, options: CityUiOptions): CityUiHa
       tour.root,
       element('div', { className: 'tidb-card tidb-legal-card' }, createLegalPanel(locale)),
     ]
-    if (controls) children.splice(3, 0, controls)
+    if (controls) children.splice(3, 0, controls.root)
     root.replaceChildren(...children)
   }
 
@@ -352,7 +368,6 @@ export function mountCityUi(root: HTMLElement, options: CityUiOptions): CityUiHa
     locale: () => locale,
     setLocale(next) {
       if (disposed || next === locale) return
-      currentSql = root.querySelector<HTMLTextAreaElement>('textarea')?.value ?? currentSql
       locale = next
       persistLocale(locale, options.storage)
       options.onLocaleChange?.(locale)
@@ -363,8 +378,11 @@ export function mountCityUi(root: HTMLElement, options: CityUiOptions): CityUiHa
       chapter = Math.max(0, Math.min(TOUR_CHAPTERS.length - 1, Math.trunc(index)))
       render()
     },
+    syncControls,
     dispose() {
       disposed = true
+      controls = null
+      sql = undefined
       root.replaceChildren()
       root.classList.remove('tidb-surface', 'ticity-ui')
     },

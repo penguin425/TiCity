@@ -20,6 +20,8 @@ function pipeline() {
     shadowMap: { enabled: false, type: THREE.PCFShadowMap, autoUpdate: true, needsUpdate: false },
     capabilities: { maxSamples: 4 },
     getPixelRatio: () => 1,
+    getRenderTarget: () => null,
+    setRenderTarget: vi.fn(),
     getSize: (target: THREE.Vector2) => target.set(1440, 900),
     setPixelRatio: vi.fn(),
     setSize: vi.fn(),
@@ -36,6 +38,41 @@ function pipeline() {
 }
 
 describe('completed logical City render frames', () => {
+  it('retains full scene MSAA without duplicating it on the composite across frames', () => {
+    const addPass = vi.spyOn(EffectComposer.prototype, 'addPass')
+    const { rendering, renderer, composerDraw } = pipeline()
+    try {
+      // Keep the real swap chain, replacing only the individual GPU passes.
+      composerDraw.mockRestore()
+      const draws = addPass.mock.calls.map(([pass]) =>
+        vi.spyOn(pass, 'render').mockImplementation(() => {}))
+      rendering.resize(1440, 900, 2)
+      rendering.resize(1440, 900, 2)
+      expect(renderer.setSize).toHaveBeenCalledTimes(1)
+      expect(renderer.setPixelRatio).toHaveBeenCalledTimes(1)
+      for (const theme of ['day', 'night', 'night', 'day'] as const) {
+        rendering.setTheme(theme)
+        rendering.render()
+      }
+      const [scene, ao, bloom, output] = draws
+      expect(scene).toHaveBeenCalledTimes(4)
+      expect(bloom).toHaveBeenCalledTimes(2)
+      for (const [, composite, source] of scene.mock.calls) {
+        expect(source.samples).toBe(4)
+        expect(source.depthTexture).toBeTruthy()
+        expect([source.width, source.height]).toEqual([2880, 1800])
+        expect(composite.samples).toBe(0)
+      }
+      for (const [, composite, source] of ao.mock.calls) {
+        expect(source.samples).toBe(4)
+        expect(composite.samples).toBe(0)
+      }
+      for (const [, , input] of output.mock.calls) expect(input.samples).toBe(0)
+    } finally {
+      rendering.dispose()
+    }
+  })
+
   it('counts a completed composer frame once even when it submits many WebGL passes', () => {
     const { rendering, renderer, composerDraw } = pipeline()
     try {

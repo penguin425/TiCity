@@ -1,8 +1,14 @@
 # TiDB v8.5 ソース比較監査 — 2026-10-05
 
+## v0.15.0 の再検証
+
+`tidb-v8.5-model-10` ではイベント時点の診断、TiFlash の ReadIndex と適用の合流、
+障害後のリーダー再選出、Region 分割後の経路、GC の回収時点を検証した。
+[MODEL_BOUNDARY.md](MODEL_BOUNDARY.md) に一次資料とモデル上の制限を記載した。
+
 ## v0.12.0 での追加精緻化
 
-現行のモデルは `tidb-v8.5-model-9`。SQL の実行可能コメント・型変換・主キー範囲、
+v0.12.0 でのモデルは `tidb-v8.5-model-9`。SQL の実行可能コメント・型変換・主キー範囲、
 連続操作での状態保持と quorum、Raft の vote / persist / apply、GC の完全な論理入力と
 Delete eligibility、MPP の独立した複製と逐次結果受信を追加検証した。
 固定ソースへのリンク、修正内容、教育上の省略は [REFINEMENT.md](REFINEMENT.md) に記録する。

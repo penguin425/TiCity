@@ -5,7 +5,7 @@
  * receive them as projections and must not invent alternate simulation state.
  */
 
-export const TIDB_MODEL_VERSION = 'tidb-v8.5-model-9'
+export const TIDB_MODEL_VERSION = 'tidb-v8.5-model-10'
 
 export type NodeStatus = 'up' | 'down' | 'degraded'
 export type NodeKind = 'tiproxy' | 'tidb' | 'pd' | 'tikv' | 'tiflash'
@@ -1095,6 +1095,12 @@ export type TraceStateDelta =
     to: TraceProtocolLaneStage
   }>
   | Readonly<{
+    kind: 'protocol_region_dispatch'
+    laneId: 'async_commit' | 'two_pc'
+    regionId: number
+    operation: 'prewrite' | 'commit_async'
+  }>
+  | Readonly<{
     kind: 'protocol_timestamp'
     laneId: TraceProtocolLaneId
     purpose:
@@ -1400,7 +1406,11 @@ export interface SqlAnalysis {
   explanation: string
 }
 
+/** Privacy-safe route metadata. Reproduction also needs the initial state,
+ * controls, request and fixed-step history. Never include SQL or literals. */
 export interface ReplaySpec {
+  readPolicy: ReadPolicy
+  networkLatencyMs: number
   modelVersion: string
   seed: number
   scenarioId: ScenarioId | null
@@ -1466,6 +1476,8 @@ export interface TiDBSimulationOptions {
 }
 
 export interface TiDBSimulationApi {
+  /** Isolated state after guided setup and before the first event. */
+  readonly scenarioStartState: TiCityState | null
   readonly state: TiCityState
   update(deltaSeconds: number): void
   setControl<K extends keyof TiDBControls>(key: K, value: TiDBControls[K]): void

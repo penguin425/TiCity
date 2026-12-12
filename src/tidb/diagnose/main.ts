@@ -3,16 +3,13 @@
 import '../app.css'
 
 import { createTiDBSimulation, TIDB_SCENARIOS } from '../model'
-import type {
-  ScenarioId,
-  TiCityState,
-  TraceStateSnapshot,
-} from '../model/types'
+import type { ScenarioId } from '../model/types'
 import { createNavigation, createWordmark, prepareDocument } from '../page-shell'
 import { resolveLocale } from '../ui/catalog'
 import { createTraceInspector } from '../ui/trace-inspector'
 import { resolveDiagnoseCursor } from './cursor'
 import { mountDiagnose } from './index'
+import { diagnosticSnapshotAt } from './projection'
 import {
   DIAGNOSE_PAGE_COPY,
   diagnoseCursorNote,
@@ -28,48 +25,6 @@ function selectedScenario(): ScenarioId {
     : 'hotspot-split'
 }
 
-function projectionAtEvent(
-  finalState: TiCityState,
-  snapshot: TraceStateSnapshot | null,
-): unknown {
-  if (!snapshot) return finalState
-  const detailedRegions = new Map(
-    snapshot.regions.map((region) => [region.regionId, region]),
-  )
-  return {
-    ...finalState,
-    tso: {
-      ...finalState.tso,
-      lastAllocated: snapshot.tsoLastAllocated,
-    },
-    transactions: snapshot.transaction === null
-      ? []
-      : [{
-          ...snapshot.transaction,
-          phase: snapshot.transaction.stage,
-          conflict: false,
-        }],
-    ...(snapshot.lockLab === undefined ? {} : { lockLab: snapshot.lockLab }),
-    ...(snapshot.raftLab === undefined ? {} : { raftLab: snapshot.raftLab }),
-    ...(snapshot.protocolLab === undefined
-      ? {}
-      : { protocolLab: snapshot.protocolLab }),
-    ...(snapshot.gcLab === undefined ? {} : { gcLab: snapshot.gcLab }),
-    ...(snapshot.tiflashMppLab === undefined
-      ? {}
-      : { tiflashMppLab: snapshot.tiflashMppLab }),
-    regions: finalState.regions.map((region) => {
-      const detail = detailedRegions.get(region.id)
-      if (!detail) return region
-      return {
-        ...region,
-        ...detail,
-        peers: detail.peers,
-      }
-    }),
-  }
-}
-
 function boot(): void {
   const root = document.querySelector<HTMLElement>('#diagnose-app')
   if (!root) throw new Error('Missing #diagnose-app')
@@ -78,7 +33,6 @@ function boot(): void {
   const copy = DIAGNOSE_PAGE_COPY[locale]
   prepareDocument(locale)
   const simulation = createTiDBSimulation({ seed: 425 })
-  const scenarioStartState = simulation.state
   const scenario = selectedScenario()
   const receipt = simulation.runScenario(scenario)
   const requestedEventId = new URLSearchParams(location.search).get('event')
@@ -88,6 +42,7 @@ function boot(): void {
   const top = document.createElement('div')
   top.className = 'tidb-page-nav'
   const navigation = createNavigation('diagnose', locale)
+  navigation.setTraceContext(scenario, cursor.event?.id ?? null)
   top.append(createWordmark(locale), navigation.root)
 
   const controls = document.createElement('div')
@@ -150,12 +105,7 @@ function boot(): void {
   content.className = 'tidb-page-content'
   mountDiagnose(content, {
     locale,
-    snapshot: projectionAtEvent(
-      cursor.resolution === 'scenario-start'
-        ? scenarioStartState
-        : simulation.state,
-      cursor.snapshot,
-    ),
+    snapshot: diagnosticSnapshotAt(cursor, simulation.scenarioStartState, simulation.state),
   })
 
   const inspector = createTraceInspector(receipt, cursor.event, locale, (eventId) => {

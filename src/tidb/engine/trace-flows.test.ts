@@ -44,6 +44,8 @@ function receipt(events: readonly TraceEvent[]): TraceReceipt {
     durationMs: 1200,
     replay: {
       modelVersion: 'test',
+      readPolicy: 'leader',
+      networkLatencyMs: 12,
       seed: 1,
       scenarioId: 'point-read',
       query: {
@@ -52,7 +54,7 @@ function receipt(events: readonly TraceEvent[]): TraceReceipt {
         table: 'accounts',
         accessPath: 'point_get',
         aggregateShape: null,
-  predicateShape: 'none',
+        predicateShape: 'none',
       },
       transactionMode: 'pessimistic',
       commitProtocol: null,
@@ -343,6 +345,31 @@ describe('TraceReceipt-driven city flows', () => {
     expect(flows.activeEventIds).toEqual(['branch-a', 'branch-b'])
     flows.dispose()
     city.dispose()
+  })
+
+  it('honours 20× playback and keeps paused buffers unchanged until a seek', () => {
+    const city = createTiDBSceneGraph()
+    const flows = createTraceFlows(city)
+    try {
+      flows.play(receipt([event({ id: 'one' }), event({ id: 'two', atMs: 500 })]))
+      flows.setPlaybackRate(20)
+      flows.update(0.01)
+      expect(flows.cursorMs).toBeCloseTo(200)
+      flows.setPaused(true)
+      const endpoints = flows.object.getObjectByName('trace-flow:endpoints') as THREE.InstancedMesh
+      const before = [flows.mesh.instanceMatrix.version, endpoints.instanceMatrix.version]
+      for (let i = 0; i < 60; i++) {
+        flows.setPlaybackRate(20)
+        flows.update(1 / 60)
+      }
+      expect([flows.mesh.instanceMatrix.version, endpoints.instanceMatrix.version]).toEqual(before)
+      expect(flows.seek('two')).toBe(true)
+      expect(flows.playback.event?.id).toBe('two')
+      expect(endpoints.instanceMatrix.version).toBeGreaterThan(before[1])
+    } finally {
+      flows.dispose()
+      city.dispose()
+    }
   })
 
   it('pauses, steps, and replays without changing the receipt timeline', () => {

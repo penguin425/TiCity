@@ -131,7 +131,7 @@ describe('Diagnose page copy', () => {
     expect(diagnoseEventName('ja', completed)).toContain('GC-key taskがDelete markerを削除')
   })
 
-  it('localizes every model-9 TiFlash/MPP event including incremental gather progress', () => {
+  it('localizes every model-10 TiFlash/MPP event including incremental gather progress', () => {
     const events = createTiDBSimulation({ seed: 425 })
       .runScenario('tiflash-mpp')
       .events

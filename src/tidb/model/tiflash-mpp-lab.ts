@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Pure model-9 TiFlash learner replication and MPP state. The fixed fixture
+ * Pure model-10 TiFlash learner replication and MPP state. The fixed fixture
  * uses synthetic identifiers, indexes, timestamps, and aggregate counters.
  */
 

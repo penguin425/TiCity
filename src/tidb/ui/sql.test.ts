@@ -3,7 +3,8 @@
 import { describe, expect, it } from 'vitest'
 
 import { installTestDom } from '../../../test/dom'
-import { createTiDBSimulation } from '../model'
+import { analyzeSql, createTiDBSimulation } from '../model'
+import { mountCityUi } from './index'
 import { CATALOG } from './catalog'
 import {
   MAX_SQL_BYTES,
@@ -44,31 +45,69 @@ describe('TiCity SQL workbench', () => {
     expect(root.querySelector('tbody')).toBeNull()
   })
 
-  it('enforces 64 KiB in memory and never writes SQL into storage', () => {
+  it.each([' ', '界'])('rejects the entire oversize edit and accepts an exact 64 KiB draft (%s)', (char) => {
     const dom = installTestDom()
     const root = dom.mount('sql') as unknown as HTMLElement
-    let analyzed = ''
+    const simulation = createTiDBSimulation()
+    const submitted: string[] = []
+    const sql = 'SELECT * FROM accounts WHERE id=1'
+    const boundary = sql + ' '.repeat(MAX_SQL_BYTES - sql.length)
     mountSqlWorkbench(root, {
       locale: 'ja',
-      analyzeSql(sql) {
-        analyzed = sql
-        return {
-          status: 'unsupported',
-          statement: 'unknown',
-          route: [],
-          plan: [],
-          warning: '未対応です。',
-        }
+      initialSql: sql,
+      analyzeSql(text) {
+        submitted.push(text)
+        return simulation.submitSql(text)
       },
     })
 
     const input = root.querySelector('textarea')!
-    input.value = 'x'.repeat(MAX_SQL_BYTES + 100)
+    const analyze = root.querySelector<HTMLButtonElement>('[data-action="analyze"]')!
+    expect(input.getAttribute('maxlength')).toBeNull()
+    // The UTF-8 case is below the UTF-16 code unit limit.
+    const oversized = char === ' ' ? boundary + ' OR id=2' : boundary.slice(0, -2) + char
+    expect(analyzeSql(oversized).status).toBe('invalid')
+    input.value = oversized
     input.dispatchEvent(new Event('input'))
-    expect(input.value).toHaveLength(MAX_SQL_BYTES)
-    root.querySelector<HTMLButtonElement>('[data-action="analyze"]')!.click()
-    expect(analyzed).toHaveLength(MAX_SQL_BYTES)
+    expect(input.value).toBe(sql)
+    expect(input.getAttribute('aria-invalid')).toBe('true')
+    expect(root.textContent).toContain(CATALOG.ja.sqlTooLong)
+    expect(analyze.disabled).toBe(true)
+    analyze.click()
+    expect(submitted).toEqual([])
+    expect(simulation.state.lastTrace).toBeNull()
+    input.value = boundary
+    input.dispatchEvent(new Event('input'))
+    expect(analyze.disabled).toBe(false)
+    analyze.click()
+    expect(submitted).toEqual([boundary])
+    expect(simulation.state.lastTrace?.analysis.kind).toBe('point_read')
     expect(dom.window.localStorage.getItem('ticity:sql')).toBeNull()
+  })
+
+  it('keeps a rejected edit blocked across language changes and checks direct submissions', () => {
+    const root = installTestDom().mount('city') as unknown as HTMLElement
+    const simulation = createTiDBSimulation()
+    const oversized = 'SELECT * FROM accounts WHERE id=1'.padEnd(MAX_SQL_BYTES) + ';SELECT 2'
+    const ui = mountCityUi(root, { locale: 'ja', simulation, initialSql: oversized, showControls: false })
+    expect(root.querySelector('textarea')!.value).toBe('')
+    ui.setLocale('en')
+    const analyze = root.querySelector<HTMLButtonElement>('[data-action="analyze"]')!
+    const input = root.querySelector('textarea')!
+    expect(analyze.disabled).toBe(true)
+    expect(root.textContent).toContain(CATALOG.en.sqlTooLong)
+    root.querySelector<HTMLButtonElement>('[data-action="clear"]')!.click()
+    expect(analyze.disabled).toBe(false)
+    input.value = oversized
+    analyze.click()
+    expect(analyze.disabled).toBe(true)
+    expect(input.value).toBe('')
+    expect(simulation.state.lastTrace).toBeNull()
+    input.value = 'SELECT * FROM accounts WHERE id=1; SELECT 2'
+    input.dispatchEvent(new Event('input'))
+    analyze.click()
+    expect(simulation.state.lastTrace).toBeNull()
+    expect(root.textContent).toContain(CATALOG.en.invalid)
   })
 
   it('never cuts a multibyte character into an invalid or oversized string', () => {

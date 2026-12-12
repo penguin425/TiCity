@@ -8,6 +8,7 @@
 
 export interface CityAudio {
   readonly enabled: boolean
+  readonly muted: boolean
   enable(): Promise<boolean>
   update(activity: Float32Array): void
   setMuted(muted: boolean): void
@@ -58,6 +59,9 @@ export function createCityAudio(): CityAudio {
   }
 
   return {
+    get muted(): boolean {
+      return muted
+    },
     get enabled(): boolean {
       return context !== null
     },

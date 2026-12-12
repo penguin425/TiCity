@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+export { CONTROL_CHOICES, CONTROL_LIMITS } from './controls'
 export { TIDB_SCENARIOS, getScenario } from './scenarios'
 export type { TiDBScenarioDefinition } from './scenarios'
 export { analyzeSql, MAX_SQL_BYTES } from './sql'

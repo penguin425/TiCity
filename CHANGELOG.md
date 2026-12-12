@@ -6,6 +6,27 @@ recorded in `NOTICE`.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-12
+
+- Move to `tidb-v8.5-model-10`. Diagnose now shows the selected event's
+  topology, transaction activity and GC state. Machine links follow each step.
+- Keep TiFlash's 57 event IDs in order, join each ReadIndex with its learner
+  apply and correct causal prerequisites in Lock, Protocol and GC labs.
+  Compact writes resolve a live leader before showing successful requests.
+- Restore City after back/forward navigation. Keep controls synchronized
+  across scenarios, playback changes and resets. Reject edits over 64 KiB
+  in UTF-8 and keep Workbench receipts out of cross-page links.
+- Bind the development server to loopback and apply a production content
+  security policy to all three pages. Fail offline checks on search errors.
+- Route representative keys by range. Let background writes split Regions
+  and feed eligible learners. Bound version queues, measure pending age,
+  respect GC retention and remove fixed-step drift on long updates.
+- Reuse Machine timeline elements, skip unchanged projections and shadow
+  invalidations, release selection references and reduce render-target memory.
+  Leave time for native keyboard scrolling when software rendering is slow.
+- Extract the TiFlash trace builder, diagnostic projections, control schema
+  and version queues. Record read policy and latency in privacy-safe metadata.
+
 ## [0.14.1] — 2026-12-12
 
 - Update Vite to 7.3.8 and Vitest including its mocker to 4.1.12.

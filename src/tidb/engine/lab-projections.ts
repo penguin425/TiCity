@@ -4,6 +4,8 @@
  */
 
 import type { TraceEvent } from '../model/types'
+import type { TiDBSceneGraph } from '../world/city'
+import type { TraceFlowPlayback } from './trace-flows'
 import { projectTransactionLab } from '../world/transaction-lab-projection'
 import { EMPTY_TRANSACTION_LAB_PROJECTION } from '../world/transaction-lab'
 import type { TransactionLabProjection } from '../world/transaction-lab'
@@ -190,5 +192,40 @@ export function projectCityLabs(
     protocol: hiddenProtocol,
     gcStorage: hiddenGcStorage,
     tiflashMpp: hiddenTiFlashMpp,
+  }
+}
+
+/** A scenario reset can reuse the same event IDs with different snapshots. */
+export function createLabSynchronizer(city: TiDBSceneGraph) {
+  let lastEvent: TraceEvent | null = null
+  let lastPulse = 0
+  let lastReduced = false
+
+  return (playback: TraceFlowPlayback, inspect: boolean): void => {
+    const event = inspect && playback.event?.snapshot ? playback.event : null
+    if (!event && !lastEvent) return
+    const reduced = playback.motion === 'reduced'
+    const pulse = reduced ? 0.5 : Math.round(playback.eventProgress * 60) / 60
+    if (event === lastEvent && pulse === lastPulse && reduced === lastReduced) return
+    lastEvent = event
+    lastPulse = pulse
+    lastReduced = reduced
+
+    // Only the active lab and a previously visible lab being hidden need work.
+    const next = projectCityLabs(event, inspect, reduced, pulse)
+    if (city.transactionLab.object.visible || next.transaction.mode !== 'hidden') {
+      city.transactionLab.update(next.transaction)
+    }
+    if (city.lockLab.object.visible || next.lock.mode !== 'hidden') city.lockLab.update(next.lock)
+    if (city.raftLab.object.visible || next.raft.mode !== 'hidden') city.raftLab.update(next.raft)
+    if (city.protocolLab.object.visible || next.protocol.mode !== 'hidden') {
+      city.protocolLab.update(next.protocol)
+    }
+    if (city.gcStorageLab.object.visible || next.gcStorage.mode !== 'hidden') {
+      city.gcStorageLab.update(next.gcStorage)
+    }
+    if (city.tiflashMppLab.object.visible || next.tiflashMpp.mode !== 'hidden') {
+      city.tiflashMppLab.update(next.tiflashMpp)
+    }
   }
 }

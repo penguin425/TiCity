@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { TiCityState } from '../model/types'
+import {
+  isActivePhase,
+  type DiagnosticSnapshot,
+  type LegacyDiagnosticSnapshot,
+} from './projection'
 import { CATALOG, resolveLocale, type Locale } from '../ui/catalog'
 import { element, svgElement } from '../ui/dom'
 import { createModelBadge } from '../ui/legal'
@@ -1945,7 +1949,7 @@ function tiflashRows(state: Record<string, unknown>): DiagnosticRow[] {
   }]
 }
 
-export function projectDiagnostics(snapshot: TiCityState | unknown): DiagnosticProjection[] {
+export function projectDiagnostics(snapshot: DiagnosticSnapshot | LegacyDiagnosticSnapshot): DiagnosticProjection[] {
   const state = record(snapshot)
   const sources: Record<DiagnoseSection, () => DiagnosticRow[]> = {
     cluster: () => clusterRows(state),
@@ -2110,7 +2114,8 @@ function rowTone(section: DiagnoseSection, row: DiagnosticRow): SummaryTone {
   }
   if (section === 'gc') {
     if (hasValue(row.blockedBy)) return 'critical'
-    return (numberValue(row.backlog) ?? 0) > 0 ? 'attention' : 'healthy'
+    const backlog = numberValue(row.backlog)
+    return backlog === undefined ? 'neutral' : backlog > 0 ? 'attention' : 'healthy'
   }
   if (section === 'tiflash') {
     const available = booleanValue(row.readReady ?? row.available)
@@ -2165,15 +2170,7 @@ function createDiagnosticSummary(
   const peakHotScore = hotScores.length > 0 ? Math.max(...hotScores) : 0
   const hotTone: SummaryTone = hotRows.length > 0 ? 'attention' : 'healthy'
 
-  const activePhases = new Set([
-    'active',
-    'waiting',
-    'prewriting',
-    'committing',
-    'commit_handoff',
-  ])
-  const activeTransactions = transactionRows.filter((row) =>
-    activePhases.has(row.phase?.toLowerCase() ?? '')).length
+  const activeTransactions = transactionRows.filter((row) => isActivePhase(row.phase)).length
   const isLockLab = lockWaitRows.length > 0 ||
     deadlockRows.length > 0 ||
     applicationRetryRows.length > 0 ||
@@ -2201,12 +2198,12 @@ function createDiagnosticSummary(
   ].reduce(strongerTone, 'neutral' as SummaryTone)
   const transactionTone = strongerTone(transactionRowsTone, lockDiagnosticTone)
 
-  const backlog = numberValue(gcRow?.backlog) ?? 0
+  const backlog = numberValue(gcRow?.backlog)
   const gcBlocked = hasValue(gcRow?.blockedBy)
-  const gcTone: SummaryTone = gcBlocked ? 'critical' : backlog > 0 ? 'attention' : 'healthy'
+  const gcTone = gcRow ? rowTone('gc', gcRow) : 'neutral'
   const gcNumbers = [
     numberValue(gcRow?.obsoleteVersions) ?? 0,
-    backlog,
+    backlog ?? 0,
     numberValue(gcRow?.collectedVersions) ?? 0,
   ]
 
@@ -2280,7 +2277,7 @@ function createDiagnosticSummary(
       chart: transactionRows.map((row) => chartDatum(
         currentLockConflictIds.has(row.id) || booleanValue(row.conflict) === true
           ? 1
-          : activePhases.has(row.phase?.toLowerCase() ?? '')
+          : isActivePhase(row.phase)
             ? 0.72
             : 0.36,
         rowTone('transactions', row),
@@ -2290,7 +2287,7 @@ function createDiagnosticSummary(
     {
       id: 'gc',
       label: copy.metrics.gcBacklog,
-      value: gcRow ? String(backlog) : '—',
+      value: value(backlog),
       detail: gcBlocked
         ? copy.detail.blocked
         : `${copy.detail.safePoint} ${gcRow?.safePoint ?? '—'}`,
@@ -2465,10 +2462,10 @@ function summarySection(
 }
 
 export interface DiagnoseOptions {
-  snapshot: TiCityState | unknown
+  snapshot: DiagnosticSnapshot | LegacyDiagnosticSnapshot
   locale?: Locale
   search?: string
-  project?: (snapshot: unknown) => readonly DiagnosticProjection[]
+  project?: (snapshot: DiagnosticSnapshot | LegacyDiagnosticSnapshot) => readonly DiagnosticProjection[]
 }
 
 function cellTone(

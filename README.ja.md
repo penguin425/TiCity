@@ -22,8 +22,8 @@ Apache-2.0ライセンスの独立した教育プロジェクトです。TiCity�
 City上部のダッシュボードに、背景SQL・commitの毎秒件数、Raft entry、正常なRegion数、GC滞留、TiFlashのモデル遅延と履歴グラフを表示します。「指標を表示／隠す」で切り替えられ、狭い画面や高さの低い画面では折りたたんで始まります。[指標の意味と停止・リセット時の扱い](docs/DASHBOARD.md)も参照してください。
 
 > [!IMPORTANT]
-> TiCity v0.14.1はTiDB v8.5 LTS系列を対象にした
-> 静的・オフラインのモデルで、model-9 TiFlash/MPP Labを含みます。SQLを実行せず、
+> TiCity v0.15.0はTiDB v8.5 LTS系列を対象にした
+> 静的・オフラインのモデルで、model-10 TiFlash/MPP Labを含みます。SQLを実行せず、
 > 実データや架空の結果行も返しません。入力した単一SQL文をブラウザ内で分類し、
 > モデル上の経路と説明だけを生成します。
 
@@ -60,7 +60,7 @@ v0.12ではSQL構文と主キー経路、通常操作でのquorum不足、GCの�
   Regionで独立した2-of-3 Raft chainを通ります
 - 1PCにはcleanupを残さず、Async Commitでは両Regionのcommit record解決、
   通常2PCではsecondary commitをbackgroundへ残すclient response境界
-- 1つの45 eventの不変なreceiptを2回のGC roundへ展開するmodel-9 GC/Storage
+- 1つの45 eventの不変なreceiptを2回のGC roundへ展開するmodel-10 GC/Storage
   Lab。最初はactive transactionが候補をglobal
   `minStartTS - 1`へ制限し、明示的なfixture境界でtransactionが完了した後、
   2回目の候補が前進します
@@ -74,7 +74,7 @@ v0.12ではSQL構文と主キー経路、通常操作でのquorum不足、GCの�
   除去と、DEFAULT CFの長いvalueのcleanupも含みます
 - 永続的なRegion learner複製からRegion単位のsnapshot gate、一時的なMPP
   Exchange、独立したTiDB rootまでを、1つの57 eventの不変なreceiptへ展開する
-  model-9 TiFlash/MPP Lab
+  model-10 TiFlash/MPP Lab
 - scenario内だけの2つのTiFlash StoreにまたがるRegion 24〜26の3つの選択learner
   projection。learner role、非voter、Leader commit、receive、apply、
   DeltaMerge write、applied indexの状態を表示
@@ -210,7 +210,7 @@ Raft entryを作りません。後のpatch releaseやraftstore-v2では内部経
 
 ![round 1のCompaction Filter eventを表示するTiCity GC/Storage Lab](docs/gc-storage-lab.png)
 
-TiFlash/MPP Labは、model-9の同じexact eventを
+TiFlash/MPP Labは、model-10の同じexact eventを
 [City](https://penguin425.github.io/TiCity/?scenario=tiflash-mpp&event=trace-1-event-37)、
 [Machine](https://penguin425.github.io/TiCity/machine/?scenario=tiflash-mpp&event=trace-1-event-37)、
 [Diagnose](https://penguin425.github.io/TiCity/diagnose/?scenario=tiflash-mpp&event=trace-1-event-37)
@@ -279,6 +279,10 @@ npm run build
 npm run preview
 ```
 
+開発サーバーは標準で `127.0.0.1` だけで待ち受けます。公開ビルドでは3画面に
+Content Security Policy を適用します。64 KiB（UTF-8）を超える SQL の編集は全体を
+拒否します。自由入力から別の画面に移ると、ガイドを開きます。
+
 ビルド成果物は`dist/`だけで動作します。解析サービス、Cookie、外部API、
 実クラスタへの接続はありません。自由入力SQLはメモリ内だけで扱い、
 永続化も送信もしません。
@@ -308,7 +312,7 @@ src/tidb/
   決定論的な13 tick経過値／candidate policyを分けて表示します。PDは
   observer／routing限定で、retryはapplication retryではなく、同じlogical
   Region requestに対するTiDB内部処理です。
-- model-9 Protocol Labの1PC、Async Commit、通常2PCは、3つの独立した代表的な
+- model-10 Protocol Labの1PC、Async Commit、通常2PCは、3つの独立した代表的な
   fixtureです。event durationと順番に表示するlane順序はlatency比較ではありません。
   `start_ts`と`latest_ts`はモデル上のPD TSO call、1PC timestampはTiKV result、
   Async Commit timestampはTiKVが返した`min_commit_ts`の最大値、通常2PC
@@ -316,7 +320,7 @@ src/tidb/
 - Protocol Labはtransaction commit coordinationと9本のRegion別Raft mutation
   chainを分離します。各chainはconceptual MVCC状態が変わる前に、propose、
   2 voterへのpersist、2-of-3 commit、applyを独立して示します。
-- model-9 GC/Storage Labでは、45 eventすべてがdeep-freezeされた
+- model-10 GC/Storage Labでは、45 eventすべてがdeep-freezeされた
   `gcLab`のevent後snapshotを持ち、City、Machine、Diagnoseが同じ選択snapshotを
   投影します。最初のsafe pointは`globalMinStartTS - 1`へ制限され、service
   point選択、`mysql.tidb`へのstage、Region ScanLock、visibility保存／cache
@@ -326,7 +330,7 @@ src/tidb/
   raftstore-v1 fixtureへ固定しています。ResolveLock内部のRaft詳細、
   raftstore-v2のDelete Range挙動、compactionのschedule／時間、実SST layout、
   physical byte、Raft log GCはモデル化しません。
-- model-9 TiFlash/MPP Labでは、57 eventすべてがdeep-freezeされた
+- model-10 TiFlash/MPP Labでは、57 eventすべてがdeep-freezeされた
   `tiflashMppLab`のevent後snapshotを持ちます。選択した3つのRegion learnerは
   scenario内だけの2つのTiFlash Storeにまたがります。永続的なlearner複製は
   6本の一時的なExchange tunnelと分離され、2 fragmentとTiFlash上の4つの
@@ -335,9 +339,8 @@ src/tidb/
   Regionはそれぞれ独立にsafe-ts fast pathを使うか、local learnerのapplied
   indexでReadIndexを待ちます。baselineはretry 0回、TiKV fallbackなしと宣言した
   成功fixtureであり、一般的なretry／fallback保証ではありません。
-- 初期36 Regionは教育用の代表値です。split後の追加Regionは2D診断に現れ、
-  3D Cityは安定した36個のRegion slotを表示します。実クラスタの規模や時間を
-  再現するものではありません。
+- 初期36 Regionは教育用の代表値です。背景負荷のsplitは1 tickに最大1件、合計512 Regionまでです。
+  ダッシュボードは全Regionを数え、3D Cityは36個のRegion slotを表示します。
 
 v0.9では、機構レベルの詳細projectionを6 scenarioへ適用しています。
 複数Regionトランザクションはtransaction 2PC、RegionごとのRaft、概念上のMVCCを

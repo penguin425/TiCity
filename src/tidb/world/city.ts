@@ -278,7 +278,7 @@ function raftNetwork(material: THREE.LineBasicMaterial): CityNetwork {
   return { domain: 'raft', object, componentIds: ids }
 }
 
-export function createTiDBSceneGraph(): TiDBSceneGraph {
+export function createTiDBSceneGraph(onShadowChange?: () => void): TiDBSceneGraph {
   const root = new THREE.Group()
   root.name = 'ticity:world'
   const registry = new Registry()
@@ -797,7 +797,9 @@ export function createTiDBSceneGraph(): TiDBSceneGraph {
       out.set(anchor[0], anchor[1], anchor[2])
       return true
     },
-    updateState: regionPeers.updateState,
+    updateState(state): void {
+      if (regionPeers.updateState(state)) onShadowChange?.()
+    },
     updateVisuals(deltaSeconds: number): void {
       environment.update(deltaSeconds)
     },

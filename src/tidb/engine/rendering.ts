@@ -72,6 +72,10 @@ export function createCityRendering(
   })
   target.texture.name = 'TiCity HDR color'
   const composer = new EffectComposer(renderer, target)
+  // The scene renders into readBuffer with MSAA. AO composites the resolved
+  // image into writeBuffer, then OutputPass swaps back for the next frame.
+  // Bloom never swaps. Full-screen passes need no second multisample buffer.
+  composer.writeBuffer.samples = 0
   const renderPass = new RenderPass(scene, camera)
   const occlusion = new CityAmbientOcclusionPass(scene, camera, 1, 1)
   occlusion.updateGtaoMaterial({ radius: 5, thickness: 2, distanceFallOff: 0.8, samples: 8 })
@@ -85,6 +89,9 @@ export function createCityRendering(
 
   let theme: CityTheme = 'day'
   let wideViewport = true
+  let lastWidth = 0
+  let lastHeight = 0
+  let lastPixelRatio = renderer.getPixelRatio()
   let disposed = false
   let renderedFrames = 0
 
@@ -146,10 +153,19 @@ export function createCityRendering(
         sun.shadow.map = null
         renderer.shadowMap.needsUpdate = true
       }
-      renderer.setPixelRatio(pixelRatio)
-      renderer.setSize(width, height, false)
-      composer.setPixelRatio(pixelRatio)
-      composer.setSize(width, height)
+      // Changing camera framing or HUD visibility can request a resize without
+      // changing either the canvas size or the postprocessing targets.
+      if (pixelRatio !== lastPixelRatio) {
+        renderer.setPixelRatio(pixelRatio)
+        composer.setPixelRatio(pixelRatio)
+        lastPixelRatio = pixelRatio
+      }
+      if (width !== lastWidth || height !== lastHeight) {
+        renderer.setSize(width, height, false)
+        composer.setSize(width, height)
+        lastWidth = width
+        lastHeight = height
+      }
     },
     invalidateShadows(): void {
       renderer.shadowMap.needsUpdate = true

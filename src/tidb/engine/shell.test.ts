@@ -5,8 +5,12 @@ import { describe, expect, it } from 'vitest'
 import type { TraceReceipt } from '../model/types'
 import { createTiDBSimulation } from '../model/simulation'
 import { CITY_ORBIT } from './camera'
+import { createTiDBSceneGraph } from '../world/city'
+import { createLabSynchronizer } from './lab-projections'
+import { createTraceFlows } from './trace-flows'
 import {
   cityFrameDelay,
+  cityScrollDelay,
   cityPixelRatio,
   cityProjectionAspect,
   cityViewOcclusion,
@@ -73,6 +77,48 @@ describe('city shell trace replay gate', () => {
     expect(cityFrameDelay(250)).toBe(50)
     expect(cityFrameDelay(500)).toBe(100)
     expect(cityFrameDelay(5_000)).toBe(100)
+  })
+
+  it('gives native panel scrolling a turn only when rendering is slow', () => {
+    const panel = { scrollHeight: 803, clientHeight: 398 }
+    expect(cityScrollDelay(650, 'ArrowDown', panel)).toBeGreaterThan(0)
+    expect(cityScrollDelay(16, 'ArrowDown', panel)).toBe(0)
+    expect(cityScrollDelay(650, 'w', panel)).toBe(0)
+    expect(cityScrollDelay(650, 'PageUp', { ...panel, clientHeight: 803 })).toBe(0)
+  })
+
+  it('changes labs on reused event IDs and only updates labs entering or leaving view', () => {
+    const city = createTiDBSceneGraph()
+    const flows = createTraceFlows(city)
+    const sync = createLabSynchronizer(city)
+    const labs = [city.transactionLab, city.lockLab, city.raftLab,
+      city.protocolLab, city.gcStorageLab, city.tiflashMppLab]
+    const counts = () => labs.map(lab => lab.debug.updateCount)
+    const simulation = createTiDBSimulation()
+    try {
+      flows.play(simulation.runScenario('lock-deadlock'))
+      const first = { ...flows.playback, motion: 'reduced' as const }
+      sync(first, true)
+      sync({ ...first, eventProgress: 0.8 }, true)
+      expect(counts()).toEqual([0, 1, 0, 0, 0, 0])
+      expect(city.lockLab.object.visible).toBe(true)
+      flows.play(simulation.runScenario('tikv-failover'))
+      const next = { ...flows.playback, motion: 'reduced' as const }
+      expect(next.event!.id).toBe(first.event!.id)
+      sync(next, true)
+      expect(city.lockLab.object.visible).toBe(false)
+      expect(city.raftLab.object.visible).toBe(true)
+      expect(counts()).toEqual([0, 2, 1, 0, 0, 0])
+      sync(next, false)
+      for (let i = 0; i < 60; i++) {
+        sync({ ...next, motion: 'full', eventProgress: i / 60 }, false)
+      }
+      expect(counts()).toEqual([0, 2, 2, 0, 0, 0])
+      expect(labs.every(lab => !lab.object.visible)).toBe(true)
+    } finally {
+      flows.dispose()
+      city.dispose()
+    }
   })
 
   it('uses model discriminators to keep all detailed labs exclusive', () => {
