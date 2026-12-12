@@ -6,6 +6,12 @@ recorded in `NOTICE`.
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-12
+
+- Shorten the English and Japanese READMEs and link all three views to
+  the same TiKV leader election. Clarify how to run the release archive
+  and the source checkout. Application behavior and model 10 are unchanged.
+
 ## [0.15.0] — 2026-12-12
 
 - Move to `tidb-v8.5-model-10`. Diagnose now shows the selected event's
