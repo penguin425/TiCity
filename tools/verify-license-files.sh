@@ -18,33 +18,29 @@ grep -q "legalFileNames = \['LICENSE', 'NOTICE'\]" vite.config.ts
 grep -q "href: './LICENSE'" src/tidb/ui/legal.ts
 grep -q "href: './NOTICE'" src/tidb/ui/legal.ts
 
-if rg --hidden -n \
-  --glob '!.git/**' \
-  --glob '!node_modules/**' \
-  --glob '!dist/**' \
-  --glob '!CHANGELOG.md' \
-  --glob '!tools/verify-license-files.sh' \
+# grep returns 1 for no matches. A missing tool or unreadable input must
+# fail this check, even inside a shell conditional.
+reject_matches() {
+  local message="$1" status=0
+  shift
+  git grep -InE --untracked --exclude-standard "$@" || status=$?
+  case "$status" in
+    1) return 0 ;;
+    0) echo "$message" >&2; exit 1 ;;
+    *) echo "Offline boundary check failed (git grep $status)." >&2; exit "$status" ;;
+  esac
+}
+
+reject_matches 'A legacy product identifier is still referenced.' \
   'TiDB City|TiDB-City|tidb-city|TIDBCITY|TiDBCity|TIDB_CITY' \
-  .
-then
-  echo "A legacy product identifier is still referenced." >&2
-  exit 1
-fi
+  -- . ':!CHANGELOG.md' ':!tools/verify-license-files.sh'
 
-if rg -n \
+reject_matches 'Removed runtime or analytics dependency is still referenced.' \
   '@electric-sql/pglite|plausible\.io|window\.plausible' \
-  package.json package-lock.json index.html machine diagnose src/tidb
-then
-  echo "Removed runtime or analytics dependency is still referenced." >&2
-  exit 1
-fi
+  -- package.json package-lock.json index.html machine diagnose src/tidb
 
-if rg -n \
+reject_matches 'Unexpected runtime network path found in a static surface.' \
   '<script[^>]+src=["'\'']https?://|navigator\.sendBeacon|XMLHttpRequest|fetch\(' \
-  index.html machine/index.html diagnose/index.html src/tidb
-then
-  echo "Unexpected runtime network path found in a static surface." >&2
-  exit 1
-fi
+  -- index.html machine/index.html diagnose/index.html src/tidb
 
 echo "License, attribution, dependency, and offline-runtime checks passed."

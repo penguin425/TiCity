@@ -49,12 +49,12 @@ function event(
   return found
 }
 
-describe('model-9 TiFlash learner and MPP vertical slice', () => {
+describe('model-10 TiFlash learner and MPP vertical slice', () => {
   it('is deterministic, bounded, fully snapshotted, and versioned', () => {
     const first = run()
     const second = run()
 
-    expect(TIDB_MODEL_VERSION).toBe('tidb-v8.5-model-9')
+    expect(TIDB_MODEL_VERSION).toBe('tidb-v8.5-model-10')
     expect(first).toEqual(second)
     expect(first.receipt.succeeded).toBe(true)
     expect(first.receipt.events).toHaveLength(57)

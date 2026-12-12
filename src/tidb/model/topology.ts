@@ -12,6 +12,17 @@ import type {
 
 export const INITIAL_REGION_COUNT = 36
 export const KEYSPACE_END = 36_000_000
+const INITIAL_REGION_WIDTH = KEYSPACE_END / INITIAL_REGION_COUNT
+
+// Fixed synthetic keys in the original keyspace. Workbench routes never use
+// a SQL literal or a position in the changing array of live Regions.
+const REPRESENTATIVE_KEY: ReadonlyMap<string, number> = new Map([
+  ['inventory', 6_250_000],
+  ['accounts', 9_250_000],
+  ['orders', 15_250_000],
+  ['order_items', 18_250_000],
+  ['events', 32_250_000],
+])
 
 function node(
   id: string,
@@ -69,7 +80,6 @@ function createPeers(leaderStoreId: StoreId): RegionPeerState[] {
 }
 
 export function createRegions(): RegionState[] {
-  const width = KEYSPACE_END / INITIAL_REGION_COUNT
   const stores: StoreId[] = ['tikv-1', 'tikv-2', 'tikv-3']
   const regions: RegionState[] = []
 
@@ -77,8 +87,8 @@ export function createRegions(): RegionState[] {
     const leaderStoreId = stores[index % stores.length]
     regions.push({
       id: index,
-      startKey: index * width,
-      endKey: (index + 1) * width,
+      startKey: index * INITIAL_REGION_WIDTH,
+      endKey: (index + 1) * INITIAL_REGION_WIDTH,
       peers: createPeers(leaderStoreId),
       leaderStoreId,
       term: 1,
@@ -115,4 +125,21 @@ export function regionForKey(regions: readonly RegionState[], key: number): Regi
 
 export function clonePeers(peers: readonly RegionPeerState[]): RegionPeerState[] {
   return peers.map((peer) => ({ ...peer }))
+}
+
+export function representativeRegions(
+  regions: readonly RegionState[],
+  table: string | null,
+  scan: boolean,
+): RegionState[] {
+  const key = table === null ? undefined : REPRESENTATIVE_KEY.get(table)
+  if (key === undefined) return []
+  const first = regionForKey(regions, key)
+  if (!scan) return [first]
+  // The compact scan samples three fixed keys even after a range splits.
+  return [
+    first,
+    regionForKey(regions, key + INITIAL_REGION_WIDTH),
+    regionForKey(regions, key + 2 * INITIAL_REGION_WIDTH),
+  ]
 }

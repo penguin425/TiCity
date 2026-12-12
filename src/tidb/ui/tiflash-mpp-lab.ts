@@ -874,7 +874,7 @@ export function createTiFlashMppLabPanel(
     root,
     update(event): void {
       /*
-       * Deliberately retain only the synthetic model-9 snapshot. Event labels,
+       * Deliberately retain only the synthetic model-10 snapshot. Event labels,
        * details, metadata, SQL, and active-event payloads never enter this UI.
        */
       currentSnapshot = event?.snapshot?.tiflashMppLab

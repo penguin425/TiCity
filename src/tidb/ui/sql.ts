@@ -8,12 +8,13 @@ import type {
   TraceEvent,
   TraceReceipt,
 } from '../model/types'
+import { MAX_SQL_BYTES } from '../model/sql'
 import { CATALOG, message, sqlExplanation, type Locale } from './catalog'
 import { element } from './dom'
 import { traceEndpointLabel, traceEventCopy } from './event-copy'
 import { createModelBadge } from './legal'
 
-export const MAX_SQL_BYTES = 64 * 1024
+export { MAX_SQL_BYTES }
 
 export type SqlRoutePlane = 'data' | 'control' | 'transaction' | 'replication'
 
@@ -41,10 +42,12 @@ export interface SqlWorkbenchOptions {
   analyzeSql: SqlAnalyzer
   onReceipt?: (receipt: unknown) => void
   initialSql?: string
+  initialRejected?: boolean
 }
 
 export interface SqlWorkbenchHandle {
   root: HTMLElement
+  readonly rejected: boolean
   value(): string
   clear(): void
 }
@@ -209,51 +212,54 @@ export function mountSqlWorkbench(
   root: HTMLElement,
   options: SqlWorkbenchOptions,
 ): SqlWorkbenchHandle {
-  const { locale } = options
+  const { locale, analyzeSql, onReceipt } = options
   const textarea = element('textarea', {
     className: 'tidb-sql-textarea',
     attrs: {
       rows: '5',
-      maxlength: String(MAX_SQL_BYTES),
+      autocomplete: 'off',
       spellcheck: 'false',
       'aria-label': message(locale, 'sqlTitle'),
       placeholder: message(locale, 'sqlPlaceholder'),
     },
   })
-  textarea.value = truncateSql(options.initialSql ?? '')
 
   const byteCount = element('span')
-  const truncation = element('span', { className: 'tidb-warning' })
+  const warning = element('span', { className: 'tidb-warning', attrs: { role: 'alert' } })
   const output = element('div', { className: 'tidb-sql-result' },
     element('p', { className: 'tidb-no-results', text: message(locale, 'noAnalysis') }),
   )
-
-  const updateCount = () => {
-    byteCount.textContent = `${sqlByteLength(textarea.value).toLocaleString()} / ${MAX_SQL_BYTES.toLocaleString()} B`
-  }
-  textarea.addEventListener('input', () => {
-    const truncated = truncateSql(textarea.value)
-    if (truncated !== textarea.value) {
-      textarea.value = truncated
-      truncation.textContent = message(locale, 'sqlTooLong')
-    } else {
-      truncation.textContent = ''
-    }
-    updateCount()
-  })
 
   const analyze = element('button', {
     className: 'tidb-button tidb-button--primary',
     text: message(locale, 'analyze'),
     attrs: { type: 'button', 'data-action': 'analyze' },
   })
+  let accepted = ''
+  // maxlength counts UTF-16 units and can strip a trailing clause before the
+  // input handler can see it. Reject the entire edit and keep the prior draft.
+  const validate = (sql: string, previousRejection = false): boolean => {
+    const bytes = sql.length > MAX_SQL_BYTES ? Infinity : sqlByteLength(sql)
+    const overLimit = bytes > MAX_SQL_BYTES
+    if (!overLimit) accepted = sql
+    else textarea.value = accepted
+    const rejected = previousRejection || overLimit
+    analyze.disabled = rejected
+    textarea.setAttribute('aria-invalid', String(rejected))
+    warning.textContent = rejected ? message(locale, 'sqlTooLong') : ''
+    if (rejected) output.replaceChildren()
+    const count = overLimit ? sqlByteLength(accepted) : bytes
+    byteCount.textContent = `${count.toLocaleString()} / ${MAX_SQL_BYTES.toLocaleString()} B`
+    return !rejected
+  }
+  validate(options.initialSql ?? '', options.initialRejected)
+  textarea.value = accepted
+  textarea.addEventListener('input', () => validate(textarea.value))
   analyze.addEventListener('click', () => {
-    const sql = truncateSql(textarea.value)
-    textarea.value = sql
-    const result = presentSql(options.analyzeSql(sql))
+    if (analyze.disabled || !validate(textarea.value)) return
+    const result = presentSql(analyzeSql(accepted))
     output.replaceChildren(outputView(locale, result))
-    if (result.receipt !== undefined) options.onReceipt?.(result.receipt)
-    updateCount()
+    if (result.receipt !== undefined) onReceipt?.(result.receipt)
   })
 
   const clear = element('button', {
@@ -263,9 +269,8 @@ export function mountSqlWorkbench(
   })
   clear.addEventListener('click', () => {
     textarea.value = ''
-    truncation.textContent = ''
+    validate('')
     output.replaceChildren(element('p', { className: 'tidb-no-results', text: message(locale, 'noAnalysis') }))
-    updateCount()
     textarea.focus()
   })
 
@@ -279,16 +284,16 @@ export function mountSqlWorkbench(
       ),
       element('p', { className: 'tidb-sql-help', text: message(locale, 'sqlHelp') }),
       textarea,
-      element('div', { className: 'tidb-sql-meta' }, byteCount, truncation),
+      element('div', { className: 'tidb-sql-meta' }, byteCount, warning),
       element('p', { className: 'tidb-sql-help', text: message(locale, 'sqlMemoryOnly') }),
       element('div', { className: 'tidb-actions' }, analyze, clear),
       output,
     ),
   )
-  updateCount()
 
   return {
     root,
+    get rejected() { return analyze.disabled },
     value: () => textarea.value,
     clear: () => clear.click(),
   }

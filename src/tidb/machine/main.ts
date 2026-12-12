@@ -61,7 +61,9 @@ function boot(): void {
     initialEventId: requestedEvent ?? undefined,
     stepIntervalMs: 650,
     onSeek(event) {
+      navigation.setTraceContext(scenario, event?.id ?? null)
       const url = new URL(location.href)
+      url.searchParams.set('scenario', scenario)
       if (event) url.searchParams.set('event', event.id)
       else url.searchParams.delete('event')
       history.replaceState(null, '', url)

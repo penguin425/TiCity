@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 
 import { createTiDBSimulation } from './simulation'
 import { analyzeSql } from './sql'
+import { createRegions, representativeRegions } from './topology'
 
 const pointRead = analyzeSql('SELECT * FROM accounts WHERE id = 425')
 const write = analyzeSql('UPDATE accounts SET balance = balance + 1 WHERE id = 425')
@@ -23,6 +24,62 @@ function survivingLeaderWithLaggingFollower() {
 }
 
 describe('Raft voting, routing, and recovery boundaries', () => {
+  it.each(['1pc', 'async_commit', '2pc'] as const)(
+    'elects before dispatching an optimistic %s write after a Store outage',
+    (protocol) => {
+      const simulation = createTiDBSimulation({ seed: 425 })
+      simulation.runScenario('tikv-failover')
+      simulation.setControl('transactionMode', 'optimistic')
+      simulation.setControl('commitProtocol', protocol)
+      const { receipt } = simulation.submitSql('UPDATE accounts SET balance = balance + 1 WHERE id = 425')
+      expect(receipt).toMatchObject({ outcome: 'committed', protocol })
+      const events = receipt!.events
+      const confirmed = events.findIndex((event) => event.kind === 'compact_leader_noop_apply')
+      const request = protocol === '1pc' ? 'one_phase_commit' : 'prewrite'
+      expect(confirmed).toBeGreaterThan(-1)
+      expect(events[confirmed]).toMatchObject({ regionId: 9, target: 'tikv-2' })
+      for (const kind of ['protocol_selection', request, 'mutation']) {
+        const index = events.findIndex((event) => event.kind === kind)
+        expect(index, kind).toBeGreaterThan(confirmed)
+        expect(events[index].target, kind).toBe('tikv-2')
+      }
+      expect(events.some((event) => event.status === 'success' && event.target === 'tikv-1')).toBe(false)
+    },
+  )
+
+  it.each(['optimistic', 'pessimistic'] as const)(
+    'resolves a secondary Region before sending %s writes and background cleanup',
+    (transactionMode) => {
+      const simulation = createTiDBSimulation()
+      simulation.runScenario('tikv-failover')
+      simulation.setControl('transactionMode', transactionMode)
+      const receipt = simulation.requestTrace({
+        analysis: write, regionIds: [1, 3], forceProtocol: '2pc',
+      })!
+      expect(receipt.outcome).toBe('committed')
+      const secondary = receipt.events.filter((event) => event.regionId === 3)
+      expect(secondary.slice(0, 2).map((event) => event.kind))
+        .toEqual(['leader_election', 'compact_leader_noop_apply'])
+      expect(secondary.find((event) => event.kind === 'commit_secondary'))
+        .toMatchObject({ target: 'tikv-2', path: 'background' })
+      expect(secondary.some((event) => event.target === 'tikv-1')).toBe(false)
+    },
+  )
+
+  it('rolls back before dispatch if a requested Region cannot reach quorum', () => {
+    const simulation = createTiDBSimulation()
+    simulation.runScenario('tikv-failover')
+    simulation.requestTrace({ analysis: pointRead, scenarioId: 'tikv-failover', regionIds: [0] })
+    simulation.setControl('transactionMode', 'optimistic')
+    const before = simulation.state.metrics.raftEntries
+    const receipt = simulation.requestTrace({ analysis: write, regionIds: [9] })!
+    expect(receipt.outcome).toBe('rolled_back')
+    expect(receipt.events.some((event) => event.kind === 'quorum_unavailable')).toBe(true)
+    expect(receipt.events.some((event) =>
+      ['protocol_selection', 'one_phase_commit', 'prewrite', 'mutation'].includes(event.kind))).toBe(false)
+    expect(simulation.state.metrics.raftEntries).toBe(before)
+  })
+
   it('retains a healthy leader when a different live voter is behind', () => {
     const { simulation, region } = survivingLeaderWithLaggingFollower()
     expect(region.leaderStoreId).toBe('tikv-2')
@@ -130,5 +187,52 @@ describe('Raft voting, routing, and recovery boundaries', () => {
     expect(observed.metadata.leaderApplyRequired).toBe(false)
     expect(observed.atMs).toBeGreaterThanOrEqual(applied.atMs + applied.durationMs)
     expect(served.dependsOn).toContain(applied.id)
+  })
+})
+
+describe('representative Workbench keys', () => {
+  it('keeps point, write and scan routes stable outside the split range', () => {
+    function routes(scenario: 'point-read' | 'hotspot-split') {
+      const simulation = createTiDBSimulation()
+      simulation.runScenario(scenario)
+      const before = simulation.state.tiflash.pendingVersions
+      const point = simulation.submitSql('SELECT * FROM accounts WHERE id = 425').receipt!
+      const write = simulation.submitSql('INSERT INTO events (id, account_id) VALUES (425, 7)').receipt!
+      const scan = simulation.submitSql('SELECT * FROM events').receipt!
+      expect(simulation.state.tiflash.pendingVersions - before).toBe(1)
+      return {
+        point: point.events.find((event) => event.kind === 'point_get')?.regionId,
+        write: write.events.find((event) => event.kind === 'mutation')?.regionId,
+        scan: scan.events.filter((event) => event.kind === 'coprocessor_scan').map((event) => event.regionId),
+      }
+    }
+    const original = routes('point-read')
+    expect(original).toEqual({ point: 9, write: 32, scan: [32, 33, 34] })
+    expect(routes('hotspot-split')).toEqual(original)
+  })
+
+  it('follows the lower sibling if it owns the representative key after a split', () => {
+    const regions = createRegions()
+    const upper = regions[9]
+    const midpoint = (upper.startKey + upper.endKey) / 2
+    regions.splice(9, 0, { ...upper, id: 36, endKey: midpoint })
+    upper.startKey = midpoint
+    expect(representativeRegions(regions, 'accounts', true).map((region) => region.id))
+      .toEqual([36, 10, 11])
+  })
+
+  it('requires both table and Region eligibility for TiFlash replication', () => {
+    const simulation = createTiDBSimulation()
+    const insert = analyzeSql('INSERT INTO events (id) VALUES (1)')
+    simulation.requestTrace({ analysis: insert, regionIds: [21] })
+    simulation.requestTrace({ analysis: write, regionIds: [24] })
+    expect(simulation.state.tiflash.pendingVersions).toBe(0)
+    simulation.requestTrace({ analysis: insert, regionIds: [21, 24, 25] })
+    expect(simulation.state.tiflash.pendingVersions).toBe(2)
+    const aggregate = simulation.requestTrace({
+      analysis: analyzeSql('SELECT COUNT(*) FROM events'), regionIds: [21, 24],
+    })!
+    expect(aggregate.outcome).toBe('failed')
+    expect(aggregate.events.some((event) => event.kind === 'mpp_dispatch')).toBe(false)
   })
 })

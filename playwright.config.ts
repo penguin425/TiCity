@@ -43,9 +43,10 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `npm run build && npx vite preview --host 127.0.0.1 --port ${previewPort}`,
+    command: `npm run build && npx vite preview --host 127.0.0.1 --port ${previewPort} --strictPort`,
     url: previewUrl,
-    reuseExistingServer: !process.env.CI,
+    // Existing previews may serve an earlier build and mask regressions.
+    reuseExistingServer: !process.env.CI && process.env.TICITY_REUSE_PREVIEW === '1',
     timeout: 120_000,
   },
 })

@@ -3,7 +3,7 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
 import { createCollisionMap } from '../engine/collision'
 import { createTiDBSimulation } from '../model'
@@ -301,6 +301,46 @@ describe('TiCity scene graph', () => {
     expect(instancedMeshes).toBeGreaterThanOrEqual(30)
     expect(instances).toBeGreaterThanOrEqual(1_000)
     city.dispose()
+  })
+
+  it('updates only changed racks and refreshes shadows only when their height changes', () => {
+    const invalidate = vi.fn()
+    const city = createTiDBSceneGraph(invalidate)
+    const simulation = createTiDBSimulation()
+    simulation.setControl('qps', 0)
+    const bodies = city.root.getObjectByName('tikv:region-peers') as THREE.InstancedMesh
+    const write = vi.spyOn(bodies, 'setMatrixAt')
+    const version = bodies.instanceMatrix.version
+    try {
+      for (let i = 0; i < 60; i++) {
+        simulation.update(1 / 60)
+        city.updateState(simulation.state)
+      }
+      expect(simulation.state.tick).toBe(30)
+      const region = simulation.state.regions[0]
+      region.hotScore = 0.01
+      region.peers[0].healthy = false
+      region.leaderStoreId = 'tikv-2'
+      city.updateState(simulation.state)
+      expect(city.registry.get('region.0.peer.0')?.domain).toBe('fault')
+      expect(city.registry.get('region.0.peer.1')?.peerRole).toBe('leader')
+      expect(bodies.instanceMatrix.version).toBe(version)
+      expect(write).not.toHaveBeenCalled()
+      expect(invalidate).not.toHaveBeenCalled()
+
+      region.hotScore = 100
+      city.updateState(simulation.state)
+      city.setTheme('day')
+      city.updateState(simulation.state)
+      expect(write).toHaveBeenCalledTimes(3)
+      expect(bodies.instanceMatrix.version).toBe(version + 1)
+      expect(invalidate).toHaveBeenCalledTimes(1)
+      expect(region.hotScore).toBe(100)
+      expect(city.registry.get('region.0.peer.0')?.domain).toBe('fault')
+    } finally {
+      write.mockRestore()
+      city.dispose()
+    }
   })
 
   it('projects leader election and hotspot state without losing it on theme change', () => {

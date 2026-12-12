@@ -22,7 +22,7 @@ import { createCityPicker } from './picker'
 import type { CityPicker } from './picker'
 import { createTraceFlows } from './trace-flows'
 import type { TraceFlowController } from './trace-flows'
-import { projectCityLabs } from './lab-projections'
+import { createLabSynchronizer } from './lab-projections'
 export { projectCityLabs } from './lab-projections'
 export type { CityLabProjections } from './lab-projections'
 
@@ -170,7 +170,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   const rendering = createCityRendering(renderer, scene, camera)
   rendering.resize(width, height, cityPixelRatio(width, window.devicePixelRatio))
 
-  const city = createTiDBSceneGraph()
+  const city = createTiDBSceneGraph(rendering.invalidateShadows)
   const flows = createTraceFlows(city)
   scene.add(city.root, flows.object)
   const collision = createCollisionMap(city.colliders)
@@ -205,7 +205,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   let lastTrace: TraceReceipt | null = null
   let networkEmphasis = false
   let labInspect = options.inspectLab ?? options.inspectTransactionLab ?? false
-  let labProjectionKey = ''
+  const syncDetailedLabs = createLabSynchronizer(city)
   const focusAnchor = new THREE.Vector3()
 
   function syncNetworkEmphasis(): void {
@@ -214,34 +214,6 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     if (next === networkEmphasis) return
     networkEmphasis = next
     city.setNetworkEmphasis(next)
-  }
-
-  function syncDetailedLabs(): void {
-    const playback = flows.playback
-    const event = playback.event
-    const labPulse = playback.motion === 'reduced'
-      ? 0.5
-      : Math.round(playback.eventProgress * 60) / 60
-    const key = [
-      labInspect ? 'inspect' : 'hidden',
-      playback.motion,
-      event?.id ?? '',
-      String(labPulse),
-    ].join('|')
-    if (key === labProjectionKey) return
-    labProjectionKey = key
-    const projection = projectCityLabs(
-      event,
-      labInspect,
-      playback.motion === 'reduced',
-      labPulse,
-    )
-    city.transactionLab.update(projection.transaction)
-    city.lockLab.update(projection.lock)
-    city.raftLab.update(projection.raft)
-    city.protocolLab.update(projection.protocol)
-    city.gcStorageLab.update(projection.gcStorage)
-    city.tiflashMppLab.update(projection.tiflashMpp)
   }
 
   function setTheme(next: CityTheme): void {
@@ -312,7 +284,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     camera.updateMatrixWorld()
     city.updateVisuals(motionPreference.matches ? 0 : delta)
     flows.update(delta)
-    syncDetailedLabs()
+    syncDetailedLabs(flows.playback, labInspect)
     syncNetworkEmphasis()
     audio.update(flows.activity)
     picker.update()
@@ -332,7 +304,6 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     if (state.tick !== lastStateTick || traceChanged) {
       lastStateTick = state.tick
       city.updateState(state)
-      rendering.invalidateShadows()
     }
     /*
      * Model pause and trace presentation pause are intentionally separate.
@@ -347,7 +318,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       lastTrace = null
       flows.stop()
     }
-    syncDetailedLabs()
+    syncDetailedLabs(flows.playback, labInspect)
     syncNetworkEmphasis()
   }
 
@@ -400,14 +371,12 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     setLabInspect(enabled: boolean): void {
       if (labInspect === enabled) return
       labInspect = enabled
-      labProjectionKey = ''
-      syncDetailedLabs()
+      syncDetailedLabs(flows.playback, labInspect)
     },
     setTransactionLabInspect(enabled: boolean): void {
       if (labInspect === enabled) return
       labInspect = enabled
-      labProjectionKey = ''
-      syncDetailedLabs()
+      syncDetailedLabs(flows.playback, labInspect)
     },
     setHudExpanded(expanded: boolean): void {
       if (hudExpanded === expanded) return

@@ -917,7 +917,8 @@ function asStringArray(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value)) return undefined
   const strings = value.filter((entry): entry is string =>
     typeof entry === 'string' && entry.length > 0)
-  return strings.length > 0 ? strings : undefined
+  // An explicit [] declares an independent DAG root, even after event 1.
+  return strings.length > 0 || value.length === 0 ? strings : undefined
 }
 
 function asMetadata(
@@ -3660,7 +3661,7 @@ function renderGcState(
       'data-gc-event-kind': event.kind ?? '',
       'data-gc-phase': gcLab.phase,
       'data-gc-round': String(gcLab.round),
-      'data-gc-model': 'model-9',
+      'data-gc-model': 'model-10',
     },
   },
   element('header', { className: 'tidb-machine__gc-head' },
@@ -3932,7 +3933,7 @@ function renderTiFlashMppState(
       'data-tiflash-mpp-event-id': event.id,
       'data-tiflash-mpp-event-kind': event.kind ?? '',
       'data-tiflash-mpp-phase': lab.phase,
-      'data-tiflash-mpp-model': 'model-9',
+      'data-tiflash-mpp-model': 'model-10',
     },
   },
   element('header', { className: 'tidb-machine__tiflash-head' },
@@ -4060,7 +4061,7 @@ function renderTimeline(
   receipt: MachineReceipt,
   locale: Locale,
   currentIndex: number,
-): SVGSVGElement {
+): { svg: SVGSVGElement; select(index: number): void } {
   const width = 1120
   const plotLeft = 210
   const plotRight = width - 28
@@ -4210,8 +4211,8 @@ function renderTimeline(
     class: 'tidb-machine__duration-layer',
     'aria-hidden': 'true',
   })
-  for (const layout of layouts) {
-    durationLayer.append(svgElement('rect', {
+  const durations = layouts.map((layout) => {
+    const rect = svgElement('rect', {
       class: `tidb-machine__duration is-${layout.state} is-${layout.status}`,
       x: String(layout.x),
       y: String(layout.y - 4),
@@ -4220,8 +4221,10 @@ function renderTimeline(
       rx: '4',
       'data-event-duration': String(layout.event.durationMs),
       'data-duration-domain': layout.event.domain,
-    }))
-  }
+    })
+    durationLayer.append(rect)
+    return rect
+  })
   svg.append(durationLayer)
 
   const causalLayer = svgElement('g', {
@@ -4229,6 +4232,7 @@ function renderTimeline(
     'aria-hidden': 'true',
     'data-graph-kind': 'causal-dag',
   })
+  const incoming = layouts.map((): SVGPathElement[] => [])
   const layoutById = new Map(layouts.map((layout) => [layout.event.id, layout]))
   for (let index = 0; index < layouts.length; index += 1) {
     const layout = layouts[index]
@@ -4240,7 +4244,7 @@ function renderTimeline(
       if (!previous || previous === layout) continue
       const horizontal = Math.max(0, layout.x - previous.x)
       const distance = Math.max(26, horizontal * 0.42)
-      causalLayer.append(svgElement('path', {
+      const edge = svgElement('path', {
         class: `tidb-machine__causal is-${layout.state}`,
         d: [
           `M ${previous.x} ${previous.y}`,
@@ -4253,46 +4257,36 @@ function renderTimeline(
         'data-causal-domain': layout.event.domain,
         'data-causal-path': layout.event.criticalPath === false ? 'background' : 'critical',
         'marker-end': 'url(#tidb-machine-arrow)',
-      }))
+      })
+      causalLayer.append(edge)
+      incoming[index].push(edge)
     }
   }
   svg.append(causalLayer)
 
-  const currentLayout = currentIndex >= 0 ? layouts[currentIndex] : undefined
-  if (currentLayout) {
-    svg.append(svgElement('line', {
-      class: 'tidb-machine__cursor',
-      x1: String(currentLayout.x),
-      x2: String(currentLayout.x),
-      y1: '48',
-      y2: String(top + MACHINE_LANES.length * laneHeight + 14),
-      'aria-hidden': 'true',
-    }))
-    const cursorLabelWidth = 74
-    const cursorLabelX = Math.max(
-      plotLeft,
-      Math.min(plotRight - cursorLabelWidth, currentLayout.x - cursorLabelWidth / 2),
-    )
-    svg.append(svgElement('rect', {
-      class: 'tidb-machine__cursor-badge',
-      x: String(cursorLabelX),
-      y: String(height - 28),
-      width: String(cursorLabelWidth),
-      height: '21',
-      rx: '10.5',
-      'aria-hidden': 'true',
-    }))
-    appendSvgText(
-      svg,
-      'tidb-machine__cursor-label',
-      formatModelTime(currentLayout.event.atMs),
-      cursorLabelX + cursorLabelWidth / 2,
-      height - 14,
-      { 'text-anchor': 'middle' },
-    )
-  }
+  if (!layouts.length) return { svg, select() {} }
 
-  for (const layout of layouts) {
+  const cursor = svgElement('line', {
+    class: 'tidb-machine__cursor',
+    y1: '48',
+    y2: String(top + MACHINE_LANES.length * laneHeight + 14),
+    'aria-hidden': 'true',
+  })
+  const cursorLabelWidth = 74
+  const badge = svgElement('rect', {
+    class: 'tidb-machine__cursor-badge',
+    y: String(height - 28),
+    width: String(cursorLabelWidth),
+    height: '21',
+    rx: '10.5',
+    'aria-hidden': 'true',
+  })
+  svg.append(cursor, badge)
+  const cursorLabel = appendSvgText(
+    svg, 'tidb-machine__cursor-label', '', 0, height - 14, { 'text-anchor': 'middle' },
+  )
+
+  const markers = layouts.map((layout) => {
     const { event, index, state, status, x, y } = layout
     const eventCopy = traceEventCopy(event, locale)
     const accessibleName = [
@@ -4326,6 +4320,18 @@ function renderTimeline(
     })
     const title = svgElement('title')
     title.textContent = accessibleName
+    const halo = svgElement('circle', {
+      class: 'tidb-machine__event-halo',
+      cx: String(x),
+      cy: String(y),
+      r: state === 'current' ? '14' : '12',
+    })
+    const core = svgElement('circle', {
+      class: 'tidb-machine__event-core',
+      cx: String(x),
+      cy: String(y),
+      r: state === 'current' ? '8.5' : '7',
+    })
     eventNode.append(
       title,
       svgElement('circle', {
@@ -4334,18 +4340,8 @@ function renderTimeline(
         cy: String(y),
         r: '19',
       }),
-      svgElement('circle', {
-        class: 'tidb-machine__event-halo',
-        cx: String(x),
-        cy: String(y),
-        r: state === 'current' ? '14' : '12',
-      }),
-      svgElement('circle', {
-        class: 'tidb-machine__event-core',
-        cx: String(x),
-        cy: String(y),
-        r: state === 'current' ? '8.5' : '7',
-      }),
+      halo,
+      core,
     )
     appendSvgText(
       eventNode,
@@ -4356,44 +4352,65 @@ function renderTimeline(
       { 'text-anchor': 'middle', 'aria-hidden': 'true' },
     )
     svg.append(eventNode)
-  }
+    return { eventNode, halo, core, label: shortLabel(eventCopy.label) }
+  })
 
-  if (currentLayout) {
-    const currentCopy = traceEventCopy(currentLayout.event, locale)
-    const calloutWidth = 238
-    const calloutHeight = 28
-    const calloutOnLeft = currentLayout.x > width - calloutWidth - 46
-    const calloutX = calloutOnLeft
-      ? currentLayout.x - calloutWidth - 20
-      : currentLayout.x + 20
-    const calloutY = currentLayout.y - calloutHeight / 2
-    svg.append(svgElement('line', {
-      class: 'tidb-machine__callout-leader',
-      x1: String(currentLayout.x + (calloutOnLeft ? -10 : 10)),
-      x2: String(calloutOnLeft ? calloutX + calloutWidth : calloutX),
-      y1: String(currentLayout.y),
-      y2: String(currentLayout.y),
-      'aria-hidden': 'true',
-    }))
-    svg.append(svgElement('rect', {
-      class: 'tidb-machine__callout',
-      x: String(calloutX),
-      y: String(calloutY),
-      width: String(calloutWidth),
-      height: String(calloutHeight),
-      rx: '7',
-      'aria-hidden': 'true',
-    }))
-    appendSvgText(
-      svg,
-      'tidb-machine__event-label',
-      `${String(currentLayout.index + 1).padStart(2, '0')}  ${shortLabel(currentCopy.label)}`,
-      calloutX + 11,
-      currentLayout.y + 4,
-      { 'aria-hidden': 'true' },
-    )
+  const calloutWidth = 238
+  const calloutHeight = 28
+  const leader = svgElement('line', {
+    class: 'tidb-machine__callout-leader',
+    'aria-hidden': 'true',
+  })
+  const callout = svgElement('rect', {
+    class: 'tidb-machine__callout',
+    width: String(calloutWidth),
+    height: String(calloutHeight),
+    rx: '7',
+    'aria-hidden': 'true',
+  })
+  svg.append(leader, callout)
+  const label = appendSvgText(
+    svg, 'tidb-machine__event-label', '', 0, 0, { 'aria-hidden': 'true' },
+  )
+
+  // The receipt and positions never change. Only events crossed by the
+  // cursor can change state, including the incoming edges of a causal join.
+  function select(next: number): void {
+    const { x, y, event } = layouts[next]
+    for (let i = Math.min(currentIndex, next); i <= Math.max(currentIndex, next); i++) {
+      const state = i === next ? 'current' : i < next ? 'complete' : 'future'
+      const layout = layouts[i]
+      if (state === layout.state) continue
+      layout.state = state
+      const { eventNode, halo, core } = markers[i]
+      eventNode.setAttribute('class', `tidb-machine__event is-${layout.status} is-${state}`)
+      eventNode.setAttribute('aria-current', i === next ? 'step' : 'false')
+      eventNode.dataset.eventState = state
+      halo.setAttribute('r', i === next ? '14' : '12')
+      core.setAttribute('r', i === next ? '8.5' : '7')
+      durations[i].setAttribute('class', `tidb-machine__duration is-${state} is-${layout.status}`)
+      for (const edge of incoming[i]) edge.setAttribute('class', `tidb-machine__causal is-${state}`)
+    }
+    currentIndex = next
+    cursor.setAttribute('x1', String(x))
+    cursor.setAttribute('x2', String(x))
+    const badgeX = Math.max(plotLeft, Math.min(plotRight - cursorLabelWidth, x - cursorLabelWidth / 2))
+    badge.setAttribute('x', String(badgeX))
+    cursorLabel.setAttribute('x', String(badgeX + cursorLabelWidth / 2))
+    cursorLabel.textContent = formatModelTime(event.atMs)
+    const left = x > width - calloutWidth - 46
+    const calloutX = left ? x - calloutWidth - 20 : x + 20
+    leader.setAttribute('x1', String(x + (left ? -10 : 10)))
+    leader.setAttribute('x2', String(left ? calloutX + calloutWidth : calloutX))
+    leader.setAttribute('y1', String(y))
+    leader.setAttribute('y2', String(y))
+    callout.setAttribute('x', String(calloutX))
+    callout.setAttribute('y', String(y - calloutHeight / 2))
+    label.setAttribute('x', String(calloutX + 11))
+    label.setAttribute('y', String(y + 4))
+    label.textContent = `${String(next + 1).padStart(2, '0')}  ${markers[next].label}`
   }
-  return svg
+  return { svg, select }
 }
 
 export function mountMachine(root: HTMLElement, options: MachineOptions): void {
@@ -4520,8 +4537,13 @@ export function mountMachine(root: HTMLElement, options: MachineOptions): void {
   // Seeking rebuilds the selected-event projection. Pause while a keyboard
   // reader is inside it so the timer cannot remove the focused control.
   inspectorSlot.addEventListener('focusin', stop)
+  const timeline = renderTimeline(receipt, locale, current)
+  frame.append(timeline.svg)
+  let renderedIndex: number | undefined
   const sync = () => {
-    frame.replaceChildren(renderTimeline(receipt, locale, current))
+    if (renderedIndex === current) return
+    renderedIndex = current
+    timeline.select(current)
     const event = current >= 0 ? receipt.events[current] : null
     const position = event ? current + 1 : 0
     stepMetric.value.textContent = event ? `${position} / ${total}` : copy.empty
@@ -4673,25 +4695,23 @@ export function mountMachine(root: HTMLElement, options: MachineOptions): void {
     }
     options.onSeek?.(event, current)
 
-    for (const marker of frame.querySelectorAll<SVGElement>('[data-event-index]')) {
-      marker.addEventListener('click', () => {
-        current = Number(marker.dataset.eventIndex)
-        stop()
-        sync()
-      })
-      marker.addEventListener('keydown', (rawEvent) => {
-        const keyboardEvent = rawEvent as KeyboardEvent
-        if (keyboardEvent.key !== 'Enter' && keyboardEvent.key !== ' ') return
-        keyboardEvent.preventDefault()
-        const selectedIndex = Number(marker.dataset.eventIndex)
-        if (!Number.isInteger(selectedIndex)) return
-        current = selectedIndex
-        stop()
-        sync()
-        frame.querySelector<SVGElement>(`[data-event-index="${selectedIndex}"]`)?.focus()
-      })
-    }
   }
+
+  const selectMarker = (event: Event) => {
+    const marker = (event.target as Element | null)?.closest<SVGElement>('[data-event-index]')
+    if (!marker) return
+    if (event.type === 'keydown') {
+      const { key } = event as KeyboardEvent
+      if (key !== 'Enter' && key !== ' ') return
+      event.preventDefault()
+      marker.focus()
+    }
+    current = Number(marker.dataset.eventIndex)
+    stop()
+    sync()
+  }
+  frame.addEventListener('click', selectMarker)
+  frame.addEventListener('keydown', selectMarker)
 
   play.addEventListener('click', () => {
     if (timer !== null) {

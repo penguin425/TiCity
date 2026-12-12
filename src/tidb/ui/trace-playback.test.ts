@@ -3,7 +3,7 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { installTestDom } from '../../../test/dom'
 import { applyAppearance, applyTheme } from '../page-shell'
@@ -68,6 +68,8 @@ function receipt(): TraceReceipt {
     durationMs: 48,
     replay: {
       modelVersion: 'test',
+      readPolicy: 'leader',
+      networkLatencyMs: 12,
       seed: 425,
       scenarioId: 'point-read',
       query: {
@@ -76,7 +78,7 @@ function receipt(): TraceReceipt {
         table: 'accounts',
         accessPath: 'point_get',
         aggregateShape: null,
-  predicateShape: 'none',
+        predicateShape: 'none',
       },
       transactionMode: 'pessimistic',
       commitProtocol: null,
@@ -181,6 +183,49 @@ describe('trace playback dock', () => {
     expect(ticks[2].getAttribute('aria-label')).toContain('タイムスタンプを処理')
     expect(ticks[2].getAttribute('aria-label')).not.toContain('timestamp label')
     expect(ticks[3].querySelector('.tidb-trace-playback__tick-symbol')?.textContent).toBe('·')
+  })
+
+  it('leaves a stable dock untouched and updates progress on the same playback object', () => {
+    installTestDom()
+    const trace = receipt()
+    const dock = createTracePlaybackDock('en', noActions())
+    const frame = { ...playback(trace) }
+    dock.update(frame, trace)
+    const toggle = dock.root.querySelector<HTMLButtonElement>('[data-action="trace-toggle"]')!
+    const progress = dock.root.querySelector('[data-trace-overall-progress]')!
+    const setRoot = vi.spyOn(dock.root, 'setAttribute')
+    const setToggle = vi.spyOn(toggle, 'setAttribute')
+    const setProgress = vi.spyOn(progress, 'setAttribute')
+    for (let i = 0; i < 5; i++) dock.update(frame, trace)
+    expect(setProgress).not.toHaveBeenCalled()
+    frame.overallProgress = 0.56
+    frame.eventProgress = 0.78
+    frame.elapsedMs = 2100
+    dock.update(frame, trace)
+    expect(progress.getAttribute('value')).toBe('0.56')
+    expect(dock.root.querySelector('[data-trace-event-progress]')?.getAttribute('aria-valuenow')).toBe('78')
+    expect(dock.root.dataset.elapsedMs).toBe('2100')
+    expect(setRoot).not.toHaveBeenCalled()
+    expect(setToggle).not.toHaveBeenCalled()
+    frame.phase = 'playing'
+    dock.update(frame, trace)
+    expect(toggle.textContent).toBe('Pause')
+    dock.dispose()
+  })
+
+  it('refreshes event labels and routes for reused receipt and event IDs', () => {
+    installTestDom()
+    const first = receipt()
+    const next = {
+      ...first,
+      events: [{ ...first.events[0], kind: 'route', source: 'tiproxy-1', target: 'tidb-1' },
+        ...first.events.slice(1)],
+    }
+    const dock = createTracePlaybackDock('en', noActions())
+    dock.update(playback(first), first)
+    dock.update(playback(next), next)
+    expect(dock.root.querySelector('[data-trace-label]')?.textContent).toBe('TiProxy routed the session')
+    expect(dock.root.querySelector('[data-trace-route]')?.textContent).toContain('TiProxy 1→TiDB 1')
   })
 
   it('wires all five controls and removes their listeners on dispose', () => {

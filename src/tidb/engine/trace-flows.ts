@@ -7,6 +7,7 @@
  */
 
 import * as THREE from 'three'
+import { CONTROL_LIMITS } from '../model/controls'
 import type { TraceDomain, TraceEvent, TraceReceipt } from '../model/types'
 import type { TiDBSceneGraph } from '../world/city'
 import { TICITY_LAYOUT } from '../world/layout'
@@ -547,6 +548,7 @@ export function createTraceFlows(city: TiDBSceneGraph): TraceFlowController {
   let activeCount = 0
   let dropped = 0
   let clockMs = 0
+  let sampledClockMs = -1
   let playbackRate = 1
   let presentationPaused = false
   let loopHoldMs = 0
@@ -621,6 +623,7 @@ export function createTraceFlows(city: TiDBSceneGraph): TraceFlowController {
   }
 
   function resetPool(): void {
+    sampledClockMs = -1
     for (let i = 0; i < activeCount; i++) hideParticle(active[i])
     activeCount = 0
     freeCount = MAX_PARTICLES
@@ -909,6 +912,13 @@ export function createTraceFlows(city: TiDBSceneGraph): TraceFlowController {
         : TRACE_LOOP_HOLD_MS
       if (loopHoldMs >= holdDuration) restartIteration(true)
     }
+    // A seek or a step resets the pool and still needs its first paused sample.
+    // During a loop hold, only the elapsed hold fraction can change.
+    if (clockMs === sampledClockMs) {
+      if (loopHoldMs > 0 && effectiveRate > 0) syncPlaybackState()
+      return
+    }
+    sampledClockMs = clockMs
     for (let position = 0; position < eventOrder.length; position++) {
       const eventIndex = eventOrder[position]
       if (eventStarts[eventIndex] > clockMs + SCHEDULE_EPSILON_MS) break
@@ -979,7 +989,9 @@ export function createTraceFlows(city: TiDBSceneGraph): TraceFlowController {
     play,
     update,
     setPlaybackRate(rate: number): void {
-      playbackRate = clamp(rate, 0, 16)
+      const next = clamp(rate, 0, CONTROL_LIMITS.playbackSpeed[1])
+      if (next === playbackRate) return
+      playbackRate = next
       syncPlaybackState()
     },
     setPaused(paused: boolean): void {

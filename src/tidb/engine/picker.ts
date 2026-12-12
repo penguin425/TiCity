@@ -33,11 +33,11 @@ export interface CityPickerOptions {
 
 const _ndc = new THREE.Vector2()
 const _projected = new THREE.Vector3()
-const _hits: THREE.Intersection[] = []
 
 export function createCityPicker(options: CityPickerOptions): CityPicker {
   const { dom, container, camera, city } = options
   const raycaster = new THREE.Raycaster()
+  const hits: THREE.Intersection[] = []
   const candidates = city.registry.roots() as THREE.Object3D[]
   const root = new THREE.Group()
   root.name = 'ticity:selection'
@@ -152,14 +152,17 @@ export function createCityPicker(options: CityPickerOptions): CityPicker {
       -((clientY - rectTop) / rectHeight) * 2 + 1,
     )
     raycaster.setFromCamera(_ndc, camera)
-    _hits.length = 0
-    raycaster.intersectObjects(candidates, true, _hits)
-    for (let i = 0; i < _hits.length; i++) {
-      const hit = _hits[i]
-      const component = city.registry.resolve(hit.object, hit.instanceId)
-      if (component) return component
+    try {
+      raycaster.intersectObjects(candidates, true, hits)
+      for (const hit of hits) {
+        const component = city.registry.resolve(hit.object, hit.instanceId)
+        if (component) return component
+      }
+      return null
+    } finally {
+      // An intersection owns a reference to its mesh and parent hierarchy.
+      hits.length = 0
     }
-    return null
   }
 
   function onPointerDown(event: PointerEvent): void {
@@ -220,6 +223,7 @@ export function createCityPicker(options: CityPickerOptions): CityPicker {
       label.style.color = theme === 'night' ? '#f7fbff' : '#263746'
     },
     dispose(): void {
+      hits.length = 0
       dom.removeEventListener('pointerdown', onPointerDown)
       dom.removeEventListener('pointerup', onPointerUp)
       ring.geometry.dispose()

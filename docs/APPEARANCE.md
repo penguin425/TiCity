@@ -9,8 +9,7 @@ TiDB's red accent. Classic retains the previous architectural and UI colours.
 Switching changes existing materials, lights and CSS variables in place; it
 does not restart the City, create a WebGL context, change an active receipt or
 reset the model. SQL, timestamps, transaction 2PC, Region Raft, KV and TiFlash
-retain their distinct semantic colours. The model remains
-`tidb-v8.5-model-9`.
+retain their distinct semantic colours.
 
 ![TiDB Fresh in daylight](graphics/tidb-fresh-day.png)
 

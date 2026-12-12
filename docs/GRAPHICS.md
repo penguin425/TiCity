@@ -142,7 +142,10 @@ Reduced motion stops sky movement and keeps static trace presentation; it does
 not remove the nighttime lighting. Desktop uses 4096px shadows, up to 2× pixel
 ratio and contact shading in both themes. Compact displays use direct rendering,
 2048px shadows and a 1.25× pixel-ratio cap. AO runs at half resolution while scene
-colour remains full-size and multisampled. Diagram lines retain depth testing
+colour remains full-size and multisampled. The resolved full-screen composite
+uses a single-sample target. Rack height is quantized for display to 1/1000 of
+a rack height so unchanged geometry can reuse the existing shadow map.
+Diagram lines retain depth testing
 but do not write depth, so faint topology does not become a solid AO occluder.
 Renderer counters include the complete frame, including postprocessing.
 The shell's `renderedFrames` counts completed presentation renders, including

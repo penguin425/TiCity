@@ -81,7 +81,7 @@ function labAt(
   return lab
 }
 
-describe('model-9 GC/Storage Lab trace', () => {
+describe('model-10 GC/Storage Lab trace', () => {
   it('publishes one deterministic immutable 45-event causal DAG', () => {
     const first = runGcLab()
     const second = runGcLab()

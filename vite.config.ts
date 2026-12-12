@@ -2,6 +2,7 @@
 // TiCity changes Copyright 2026 TiCity contributors.
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
@@ -38,6 +39,36 @@ export default defineConfig({
   base: './',
   plugins: [
     {
+      name: 'ticity-offline-policy',
+      apply: 'build',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html) {
+          // City initializes locale and theme before paint. Only authorize
+          // that exact bootstrap, without enabling arbitrary inline scripts.
+          const bootstrap = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+          const hash = bootstrap
+            ? ` 'sha256-${createHash('sha256').update(bootstrap).digest('base64')}'`
+            : ''
+          const policy = [
+            "default-src 'none'",
+            `script-src 'self'${hash}`,
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob:",
+            "font-src 'self'",
+            "connect-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+          ].join('; ')
+          return [{
+            tag: 'meta',
+            attrs: { 'http-equiv': 'Content-Security-Policy', content: policy },
+            injectTo: 'head-prepend',
+          }]
+        },
+      },
+    },
+    {
       name: 'ticity-legal-documents',
       generateBundle() {
         for (const fileName of legalFileNames) {
@@ -55,7 +86,7 @@ export default defineConfig({
     __TICITY_GIT_SHA__: JSON.stringify(shortGitSha()),
   },
   server: {
-    host: true,
+    host: '127.0.0.1',
     port: 5173,
     open: false,
   },

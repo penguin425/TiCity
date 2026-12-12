@@ -273,7 +273,7 @@ describe('model-2 detailed cross-Region transaction', () => {
     const first = detailedReceipt()
     const second = detailedReceipt()
 
-    expect(TIDB_MODEL_VERSION).toBe('tidb-v8.5-model-9')
+    expect(TIDB_MODEL_VERSION).toBe('tidb-v8.5-model-10')
     expect(first).toEqual(second)
 
     const byId = new Map(first.events.map((candidate) => [candidate.id, candidate]))
@@ -643,7 +643,9 @@ describe('model-3 Lock Lab deadlock and application retry', () => {
     const retryBegin = lockEvent(receipt.events, 'application_retry_begin')
     const rollback = lockEvent(receipt.events, 'deadlock_victim_rollback')
 
-    expect(error.dependsOn).toEqual([rollback.id])
+    const resolved = lockEvent(receipt.events, 'deadlock_resolved')
+    expect(resolved.dependsOn).toEqual([rollback.id])
+    expect(error.dependsOn).toEqual([resolved.id])
     expect(error.metadata).toMatchObject({
       errorCode: 1213,
       retryable: false,

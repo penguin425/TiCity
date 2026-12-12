@@ -159,7 +159,14 @@ for (const surface of pages) {
       }
     })
 
+    const policyErrors: string[] = []
+    page.on('console', (message) => {
+      if (/content security policy/i.test(message.text())) policyErrors.push(message.text())
+    })
     await page.goto(surface.path)
+    await expect(page.locator('meta[http-equiv="Content-Security-Policy"]'))
+      .toHaveAttribute('content', /connect-src 'none'/)
+    expect(policyErrors).toEqual([])
     await expect(page).toHaveTitle(surface.title)
     await expect(page.locator('body')).toHaveAttribute('data-ready', 'true')
     await expect(page.locator('main')).toBeVisible()
@@ -209,6 +216,40 @@ test('city exposes the documented model API and defaults to Japanese', async ({ 
   })
   expect(snapshot.frozen).toBe(true)
   expect(snapshot.after).toBe(snapshot.before)
+
+  // Playwright normally disables BFCache. Exercise both persisted transitions
+  // twice and keep the original canvas, SQL draft and model instance.
+  const resume = await page.evaluate(async () => {
+    const api = window.TICITY
+    const canvas = api.world!.shell.renderer.domElement
+    api.world!.shell.audio.setMuted(true)
+    const input = document.querySelector<HTMLTextAreaElement>('.tidb-sql-textarea')!
+    input.value = 'SELECT 1'
+    input.dispatchEvent(new Event('input'))
+    api.setControl('qps', 2_000)
+    api.model.setPlayback('step')
+    for (let i = 0; i < 2; i++) {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    }
+    api.runScenario('optimistic-conflict')
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    const control = (key: string) =>
+      document.querySelector<HTMLInputElement>(`[data-control="${key}"]`)!
+    return {
+      muted: api.world!.shell.audio.muted,
+      sameCanvas: canvas.isConnected && canvas === document.querySelector('.tidb-world canvas'),
+      sameDraft: input.isConnected && input.value === 'SELECT 1',
+      tick: api.model.state.tick,
+      paused: control('paused').getAttribute('aria-pressed'),
+      qps: control('qps').value,
+      mode: control('transactionMode').value,
+    }
+  })
+  expect(resume).toMatchObject({
+    muted: true, sameCanvas: true, sameDraft: true, paused: 'false', qps: '24', mode: 'optimistic',
+  })
+  await expect.poll(() => page.evaluate(() => window.TICITY.model.state.tick)).toBeGreaterThan(resume.tick)
 })
 
 test('the language query parameter selects English', async ({ page }) => {
@@ -229,6 +270,8 @@ test('Machine and Diagnose share the same detailed event cursor through the URL'
     .toHaveAttribute('data-event-domain', 'txn2pc')
   await expect(page.locator('.tidb-machine__detail')).toContainText('pessimistic lock')
   expect(new URL(page.url()).searchParams.get('event')).toBe(eventId)
+  await page.locator('[data-action="step"]').click()
+  await expectTraceLink(page, '[data-nav="diagnose"]', 'cross-region-transaction', 'trace-1-event-8', 'en')
 
   await page.goto(
     `/diagnose/?lang=en&scenario=cross-region-transaction&event=${eventId}`,
@@ -872,7 +915,7 @@ test('GC/Storage Lab Machine keeps its semantic pipeline beside the causal DAG',
   )
   await expect(state).toHaveAttribute('data-gc-phase', 'compacting')
   await expect(state).toHaveAttribute('data-gc-round', '1')
-  await expect(state).toHaveAttribute('data-gc-model', 'model-9')
+  await expect(state).toHaveAttribute('data-gc-model', 'model-10')
   await expect(pipeline).toBeVisible()
   await expect(pipeline).toHaveAttribute('tabindex', '0')
   await expect(pipeline).toHaveAttribute('data-causal-dag-replaced', 'false')
@@ -1324,7 +1367,7 @@ test('TiFlash/MPP Machine separates the causal DAG from the fragment-task graph'
     'data-tiflash-mpp-phase',
     'snapshot_gating',
   )
-  await expect(state).toHaveAttribute('data-tiflash-mpp-model', 'model-9')
+  await expect(state).toHaveAttribute('data-tiflash-mpp-model', 'model-10')
   await expect(semantic).toBeVisible()
   await expect(semantic).toHaveAttribute('tabindex', '0')
   await expect(semantic).toHaveAttribute(
@@ -2325,9 +2368,16 @@ test('SQL analysis stays local and does not retain a submitted literal', async (
   })
   await page.goto('/')
   await expect(page.locator('body')).toHaveAttribute('data-ready', 'true')
+  // The SQL boundary only needs the live UI and simulation. Avoid repeated
+  // software-GPU frames while entering and resizing a 64 KiB draft.
+  await page.evaluate(() => window.TICITY.world?.shell.stop())
   const panel = page.locator('[data-action="panel"]')
   if (await panel.getAttribute('aria-expanded') === 'false') await panel.click()
 
+  const textarea = page.locator('.tidb-sql-textarea')
+  await textarea.fill('SELECT * FROM accounts WHERE id = 1 /*' + 'あ'.repeat(22_000) + '*/')
+  await expect(textarea).toHaveAttribute('aria-invalid', 'true')
+  await expect(page.locator('[data-action="analyze"]')).toBeDisabled()
   const secret = 'customer-secret-425'
   await page.locator('.tidb-sql-textarea').fill(
     `SELECT * FROM accounts WHERE note = '${secret}' AND id = 7`,
@@ -2341,6 +2391,13 @@ test('SQL analysis stays local and does not retain a submitted literal', async (
     trace: JSON.stringify(window.TICITY.trace),
     storage: JSON.stringify({ ...localStorage }),
   }))
+  for (const link of await page.locator('[data-nav="machine"], [data-nav="diagnose"]').all()) {
+    const url = new URL((await link.getAttribute('href'))!, page.url())
+    expect(url.searchParams.has('scenario')).toBe(false)
+    expect(url.searchParams.has('event')).toBe(false)
+    expect(url.href).not.toContain(secret)
+    await expect(link).toHaveAttribute('title', /guided scenario/)
+  }
   expect(retained.trace).not.toContain(secret)
   expect(retained.storage).not.toContain(secret)
   expect(outbound).toEqual([])

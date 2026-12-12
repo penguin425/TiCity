@@ -19,6 +19,7 @@ export interface NavigationMessages {
   night: string
   model: string
   ariaLabel: string
+  openGuide: string
   relatedSurfaces: string
   switchToDay: string
   switchToNight: string
@@ -173,7 +174,7 @@ const ja: Messages = {
   noAnalysis: 'SQLを入力して経路を解析してください。',
   noResultRows: '結果行は生成しません。この画面はSQL実行環境ではありません。',
   sqlMemoryOnly: 'SQLはこのタブのメモリだけに保持され、保存・送信されません。',
-  sqlTooLong: '入力は64 KiBに切り詰められました。',
+  sqlTooLong: '64 KiBを超えたため、入力を受け付けませんでした。編集するかクリアしてください。',
   tourTitle: 'ガイドツアー',
   previous: '前へ',
   next: '次へ',
@@ -211,6 +212,7 @@ const ja: Messages = {
     night: '夜',
     model: 'TiDB v8.5 LTS 教育モデル',
     ariaLabel: '主要ナビゲーション',
+    openGuide: 'ガイドを開きます。自由入力したSQLは引き継ぎません。',
     relatedSurfaces: '関連画面',
     switchToDay: '昼テーマに切り替える',
     switchToNight: '夜テーマに切り替える',
@@ -305,7 +307,7 @@ const ja: Messages = {
       raft: '背景負荷による直近5モデル秒のRaft log entry増分を、観測時間で割った値です。明示的なシナリオの実行やWALのバイト量は含みません。',
       regions: '同じモデル状態にある正常なRegion数と、全Region数です。',
       gc: '同じモデル状態にあるGC backlogのバージョン数です。PostgreSQLのdirty bufferとは別の指標です。',
-      tiflash: '同じモデル状態にあるTiFlash learnerの遅延です。TiKV voterのquorumとは別の状態です。',
+      tiflash: 'TiFlash learnerで最古の未適用バッチが待ったモデル秒数です。TiKV voterのquorumとは別の状態です。',
     },
     boundary: 'MODEL / SIMULATED — 学習用モデルの値です。実クラスタの監視値やベンチマークではありません。',
     sampling: '小さなグラフは、このページで観測したモデル時間の履歴です。一時停止するとモデル時間の履歴も止まり、リセットすると履歴を消去します。',
@@ -339,7 +341,7 @@ const en: Messages = {
   noAnalysis: 'Enter SQL to analyze its route.',
   noResultRows: 'No result rows are generated. This surface does not execute SQL.',
   sqlMemoryOnly: 'SQL stays only in this tab’s memory. It is neither saved nor sent.',
-  sqlTooLong: 'The input was truncated to 64 KiB.',
+  sqlTooLong: 'Input over 64 KiB was rejected. Edit or clear the SQL before analyzing.',
   tourTitle: 'Guided tour',
   previous: 'Previous',
   next: 'Next',
@@ -377,6 +379,7 @@ const en: Messages = {
     night: 'Night',
     model: 'TiDB v8.5 LTS teaching model',
     ariaLabel: 'Primary navigation',
+    openGuide: 'Open a guided scenario. Workbench SQL stays on this page.',
     relatedSurfaces: 'Related surfaces',
     switchToDay: 'Switch to day theme',
     switchToNight: 'Switch to night theme',
@@ -471,7 +474,7 @@ const en: Messages = {
       raft: 'Background-load Raft-log-entry growth during up to five observed model seconds, divided by the observed interval. Explicit scenario execution and WAL byte counts are excluded.',
       regions: 'Healthy and total Region counts from the same model state.',
       gc: 'GC-backlog version count from the same model state. This is a different metric from PostgreSQL dirty buffers.',
-      tiflash: 'TiFlash learner lag from the same model state. It is separate from TiKV voter quorum.',
+      tiflash: 'TiFlash learner lag measures the age of the oldest pending batch in model seconds. It is separate from TiKV voter quorum.',
     },
     boundary: 'MODEL / SIMULATED — Educational model values, not live-cluster monitoring or a benchmark.',
     sampling: 'Sparklines show model-time history observed on this page. Pausing freezes the model-time history; resetting clears it.',
