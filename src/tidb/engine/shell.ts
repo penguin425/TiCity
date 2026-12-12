@@ -17,7 +17,7 @@ import { CITY_ORBIT, createCityCameraController } from './camera'
 import type { CityCameraController, CityViewMode } from './camera'
 import { createCollisionMap } from './collision'
 import { createCityLabels } from './labels'
-import { createCityRendering } from './rendering'
+import { createCityRendering, type CityView } from './rendering'
 import { createCityPicker } from './picker'
 import type { CityPicker } from './picker'
 import { createTraceFlows } from './trace-flows'
@@ -39,7 +39,14 @@ export interface CityShellOptions {
   readonly onSelect?: (component: CityComponent | null) => void
 }
 
+export interface Panorama extends CityView {
+  resize(width: number, height: number): void
+  update(delta: number, playback: TraceFlowController['playback'], reducedMotion: boolean): boolean
+  dispose(): void
+}
+
 export interface CityShell {
+  setPanorama(view: Panorama | null): void
   readonly renderer: THREE.WebGLRenderer
   /** Completed logical City frames; excludes postprocessing pass counts. */
   readonly renderedFrames: number
@@ -208,6 +215,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   let appearance: CityAppearance = options.appearance ?? 'classic'
   const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
 
+  let panorama: Panorama | null = null
   let raf = 0
   let running = false
   let disposed = false
@@ -271,6 +279,7 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     }
     camera.updateProjectionMatrix()
     rendering.resize(nextWidth, nextHeight, cityPixelRatio(nextWidth, window.devicePixelRatio))
+    panorama?.resize(nextWidth, nextHeight)
     picker?.resize()
     labels.update(true)
   }
@@ -301,18 +310,25 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
     lastFrameMs = lastTime === 0 ? 0 : time - lastTime
     const delta = lastTime === 0 ? 1 / 60 : Math.min(0.05, Math.max(0, (time - lastTime) / 1000))
     lastTime = time
-    controls.update(delta)
-    // Picking and cached HTML labels must project the current camera pose.
-    // WebGLRenderer normally updates this later, after those consumers run.
-    camera.updateMatrixWorld()
-    city.updateVisuals(motionPreference.matches ? 0 : delta)
+    if (!panorama) {
+      controls.update(delta)
+      // Project the current pose before picking and laying out labels.
+      camera.updateMatrixWorld()
+      city.updateVisuals(motionPreference.matches ? 0 : delta)
+    }
     flows.update(delta)
     syncDetailedLabs(flows.playback, labInspect)
     syncNetworkEmphasis()
     audio.update(flows.activity)
-    picker.update()
-    labels.update()
-    rendering.render()
+    if (panorama) {
+      // When motion is paused and the camera is still, update the model
+      // and accessible overlay without submitting redundant WebGL passes.
+      if (panorama.update(delta, flows.playback, motionPreference.matches)) rendering.render(panorama)
+    } else {
+      picker.update()
+      labels.update()
+      rendering.render()
+    }
     // Software WebGL can block for seconds. Yield a short window for queued
     // input/DOM tasks instead of immediately submitting another heavy frame.
     // Normal GPU frames keep their existing cadence and all quality settings.
@@ -380,6 +396,13 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
   return {
     renderer,
     get renderedFrames(): number { return rendering.renderedFrames },
+    setPanorama(view) {
+      if (view === panorama) return
+      panorama?.dispose()
+      panorama = view
+      resize()
+      if (!view) rendering.invalidateShadows()
+    },
     scene,
     camera,
     city,
@@ -421,6 +444,8 @@ export function createCityShell(container: HTMLElement, options: CityShellOption
       resizeObserver?.disconnect()
       window.removeEventListener('resize', resize)
       container.removeEventListener('keydown', onScrollKey)
+      panorama?.dispose()
+      panorama = null
       audio.dispose()
       labels.dispose()
       picker.dispose()

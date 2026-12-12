@@ -2,6 +2,7 @@
 
 import type { Locale } from './catalog'
 import { element } from './dom'
+import { METROPOLIS_COPY } from './metropolis-copy'
 import { PANEL_COPY } from './panel-copy'
 import { bindPanelGesture } from './panel-gesture'
 import {
@@ -16,6 +17,7 @@ interface PanelOptions {
   active(id: PanelId): boolean
   onChange(): void
   onReset(): void
+  onMetropolis?(): void
 }
 
 export interface CityPanels {
@@ -157,6 +159,12 @@ export function mountCityPanels(locale: Locale, options: PanelOptions): CityPane
         refresh()
       }),
     ))
+    if (options.onMetropolis) {
+      menu.append(button(METROPOLIS_COPY[locale].launch, 'panel-metropolis', () => {
+        menu.close()
+        options.onMetropolis?.()
+      }))
+    }
     menu.showModal()
   }
 
@@ -248,6 +256,7 @@ export function mountCityPanels(locale: Locale, options: PanelOptions): CityPane
   }
 
   function setLocale(next: Locale): void {
+    locale = next
     copy = PANEL_COPY[next]
     launch.textContent = copy.layout
     launch.title = copy.title
