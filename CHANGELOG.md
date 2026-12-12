@@ -6,6 +6,13 @@ recorded in `NOTICE`.
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-12
+
+- Update Vite to 7.3.8 and Vitest including its mocker to 4.1.12.
+- Refresh the development lockfile including nanoid 3.3.20 and source-map-js
+  1.3.0 to resolve the five packages flagged by npm audit. The Three.js
+  runtime and educational model remain unchanged.
+
 ## [0.14.0] — 2026-10-07
 
 - Add a bilingual City dashboard inspired by PGSimCity's compact metric strip.
