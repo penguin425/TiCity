@@ -37,6 +37,9 @@ import { createTiFlashMppLabPanel } from './ui/tiflash-mpp-lab'
 import { createTracePlaybackDock } from './ui/trace-playback'
 import { createTransactionLabPanel } from './ui/transaction-lab'
 import { createCityDashboard } from './ui/dashboard'
+import { mountCityPanels, type CityPanels } from './ui/panels'
+import './ui/panel-mobile.css'
+import './ui/panels.css'
 import { createDashboardMetrics } from './ui/dashboard-metrics'
 import { createTiDBWorld, type WorldHandle } from './world'
 import type { CityComponent } from './world/city'
@@ -414,6 +417,7 @@ function boot(): void {
   let traceRevision = 0
   let world: WorldHandle | null = null
   let disposed = false
+  let panels: CityPanels | undefined
 
   const layout = document.createElement('div')
   layout.className = 'tidb-layout'
@@ -485,14 +489,15 @@ function boot(): void {
   const protocolLabPanel = createProtocolLabPanel(locale)
   const gcStorageLabPanel = createGcStorageLabPanel(locale)
   const tiflashMppLabPanel = createTiFlashMppLabPanel(locale)
-  worldHost.append(
+  const labs = [
     transactionLabPanel.root,
     lockLabPanel.root,
     raftLabPanel.root,
     protocolLabPanel.root,
     gcStorageLabPanel.root,
     tiflashMppLabPanel.root,
-  )
+  ]
+  worldHost.append(...labs)
 
   const traceDock = createTracePlaybackDock(locale, {
     onSelectEvent: (eventId) => {
@@ -556,7 +561,9 @@ function boot(): void {
   const topbar = document.createElement('header')
   topbar.className = 'tidb-topbar'
   const wordmarkHost = document.createElement('div')
-  wordmarkHost.append(createWordmark(locale))
+  wordmarkHost.className = 'tidb-brand'
+  let wordmark = createWordmark(locale)
+  wordmarkHost.append(wordmark)
   const navigation = createNavigation('city', locale)
   const topCluster = document.createElement('div')
   topCluster.className = 'tidb-top-cluster'
@@ -564,13 +571,13 @@ function boot(): void {
   viewActions.className = 'tidb-view-actions'
   const viewButtons = new Map<CityViewMode, HTMLButtonElement>()
   let inspectOpen = false
-  let inspectButton: HTMLButtonElement | null = null
 
   const setView = (mode: CityViewMode): void => {
     movementPad.setMode(mode)
     world?.setMode(mode)
     currentView = mode
     layout.dataset.cameraView = mode
+    panels?.refresh()
     hint.textContent = copy[locale].hint[mode]
     for (const [candidate, control] of viewButtons) {
       control.setAttribute('aria-pressed', String(candidate === mode))
@@ -580,28 +587,20 @@ function boot(): void {
 
   const setInspect = (enabled: boolean, focus = false): void => {
     inspectOpen = enabled
-    layout.dataset.inspect = enabled ? 'open' : 'closed'
-    world?.setLabInspect(enabled)
-    inspectButton?.setAttribute('aria-pressed', String(enabled))
-    inspectButton?.setAttribute(
-      'aria-label',
-      enabled ? copy[locale].hideInspect : copy[locale].showInspect,
-    )
+    panels?.refresh()
     if (enabled && focus && activeLab !== null) {
       world?.focus(DETAIL_LAB_FOCUS[activeLab])
     }
   }
 
   const panelButton = button(copy[locale].panel, () => {
-    panelExpanded = !panelExpanded
-    layout.dataset.panel = panelExpanded ? 'open' : 'closed'
-    panelButton.setAttribute('aria-expanded', String(panelExpanded))
-    panelButton.setAttribute('aria-pressed', String(panelExpanded))
-    panelButton.setAttribute(
-      'aria-label',
-      panelExpanded ? copy[locale].hidePanel : copy[locale].showPanel,
-    )
-    world?.setHudExpanded(panelExpanded)
+    if (panelExpanded && hud.hasAttribute('data-panel-minimized')) {
+      panels?.restore('controls')
+    } else {
+      panelExpanded = !panelExpanded
+      if (panelExpanded) panels?.restore('controls')
+      panels?.refresh()
+    }
   }, panelExpanded)
   panelButton.dataset.action = 'panel'
   panelButton.setAttribute('aria-controls', 'tidb-control-panel')
@@ -619,8 +618,13 @@ function boot(): void {
     viewActions.append(control)
   }
 
-  inspectButton = button(copy[locale].inspect, () => {
-    setInspect(!inspectOpen, !inspectOpen)
+  const inspectButton = button(copy[locale].inspect, () => {
+    if (inspectOpen && labs[0].hasAttribute('data-panel-minimized')) {
+      panels?.restore('lab')
+    } else {
+      if (!inspectOpen) panels?.restore('lab')
+      setInspect(!inspectOpen, !inspectOpen)
+    }
   })
   inspectButton.dataset.action = 'inspect'
   inspectButton.setAttribute('aria-label', copy[locale].showInspect)
@@ -654,11 +658,11 @@ function boot(): void {
           // The control remains available with restricted preference storage.
         }
       }
-      syncDashboardLayout()
+      panels?.refresh()
     },
     onHelpChange(open) {
       layout.dataset.dashboardHelpOpen = String(open)
-      syncDashboardLayout()
+      panels?.refresh()
     },
   })
   layout.dataset.dashboardExpanded = String(dashboard.expanded)
@@ -775,7 +779,9 @@ function boot(): void {
       document.documentElement.lang = next
       navigation.setLocale(next)
       world?.setLocale(next)
-      wordmarkHost.replaceChildren(createWordmark(next))
+      const nextWordmark = createWordmark(next)
+      wordmark.replaceWith(nextWordmark)
+      wordmark = nextWordmark
       qps.name.textContent = copy[next].qps
       txn.name.textContent = copy[next].txn
       regions.name.textContent = copy[next].regions
@@ -789,15 +795,8 @@ function boot(): void {
       }
       audioButton.textContent = copy[next].sound
       inspectButton.textContent = copy[next].inspect
-      inspectButton.setAttribute(
-        'aria-label',
-        inspectOpen ? copy[next].hideInspect : copy[next].showInspect,
-      )
       panelButton.textContent = copy[next].panel
-      panelButton.setAttribute(
-        'aria-label',
-        panelExpanded ? copy[next].hidePanel : copy[next].showPanel,
-      )
+      panels?.setLocale(next)
       const skip = document.querySelector<HTMLElement>('.skip-link')
       if (skip) skip.textContent = copy[next].skip
       if (world) world.shell.renderer.domElement.setAttribute('aria-label', copy[next].canvas)
@@ -830,26 +829,88 @@ function boot(): void {
   app.replaceChildren(layout)
   updateDashboard()
 
+  panels = mountCityPanels(locale, {
+    layout,
+    launcher: wordmarkHost,
+    roots: {
+      navigation: [topCluster], dashboard: [dashboard.root], controls: [hud],
+      lab: labs, trace: [traceDock.root], movement: [movementPad.root],
+    },
+    active(id) {
+      switch (id) {
+        case 'controls': return panelExpanded
+        case 'lab': return inspectOpen && activeLab !== null
+        case 'movement': return !!world && currentView !== 'orbit' && window.innerWidth <= 900
+        case 'trace': return !!world
+        default: return true
+      }
+    },
+    onChange() {
+      if (disposed) return
+      const cityOnly = layout.hasAttribute('data-city-only')
+      const showHud = panelExpanded && !hud.hasAttribute('data-panel-minimized') && !cityOnly
+      const inspect = inspectOpen && !labs[0].hasAttribute('data-panel-minimized') && !cityOnly
+      layout.dataset.panel = showHud ? 'open' : 'closed'
+      layout.dataset.inspect = inspect ? 'open' : 'closed'
+      layout.toggleAttribute('data-hud-floating', showHud && hud.hasAttribute('data-panel-floating'))
+      layout.toggleAttribute('data-dashboard-detached', detached(dashboard.root))
+      panelButton.setAttribute('aria-expanded', String(showHud))
+      panelButton.setAttribute('aria-pressed', String(showHud))
+      panelButton.setAttribute('aria-label', showHud ? copy[locale].hidePanel : copy[locale].showPanel)
+      inspectButton.setAttribute('aria-pressed', String(inspect))
+      inspectButton.setAttribute('aria-label', inspect ? copy[locale].hideInspect : copy[locale].showInspect)
+      if (cityOnly || movementPad.root.hasAttribute('data-panel-minimized')) movementPad.release()
+      world?.setHudExpanded(showHud && !detached(hud))
+      world?.setLabInspect(inspect)
+      syncDashboardLayout()
+    },
+    onReset() {
+      dashboardChosen = false
+      try {
+        window.localStorage.removeItem(DASHBOARD_STORAGE_KEY)
+      } catch {
+        // Reset the in-memory preference even if storage is unavailable.
+      }
+      onCompactDashboardChange()
+    },
+  })
+
+  function detached(panel: HTMLElement): boolean {
+    return panel.hasAttribute('data-panel-floating') || panel.hasAttribute('data-panel-minimized')
+  }
+
   function syncDashboardLayout(): void {
     if (disposed || !layout.isConnected) return
+    if (layout.hasAttribute('data-city-only')) {
+      world?.shell.setLabelTopInset(0)
+      return
+    }
     // Measure only when a header/drawer changes, never inside the render loop.
     const headerBottom = Math.max(
       topbar.getBoundingClientRect().bottom,
-      viewActions.getBoundingClientRect().bottom,
+      detached(topCluster) ? 0 : viewActions.getBoundingClientRect().bottom,
     )
-    const top = Math.ceil(headerBottom + 8)
-    layout.style.setProperty('--tidb-dashboard-top', `${top}px`)
+    const shelfTop = Math.ceil(headerBottom + 8)
+    layout.style.setProperty('--tidb-shelf-top', shelfTop + 'px')
+    const shelf = layout.querySelector<HTMLElement>('.tidb-panel-shelf')
+    const top = shelf && !shelf.hidden ? Math.ceil(shelf.getBoundingClientRect().bottom + 6) : shelfTop
+    layout.style.setProperty('--tidb-dashboard-top', top + 'px')
     const dashboardBox = dashboard.root.getBoundingClientRect()
-    const contentTop = Math.ceil(top + dashboardBox.height + 8)
-    layout.style.setProperty('--tidb-content-top', `${contentTop}px`)
-    const dockTop = world ? traceDock.root.getBoundingClientRect().top : window.innerHeight - 16
+    const contentTop = detached(dashboard.root) ? top : Math.ceil(top + dashboardBox.height + 8)
+    layout.style.setProperty('--tidb-content-top', contentTop + 'px')
+    const padBottom = detached(movementPad.root) ? 0 : movementPad.root.getBoundingClientRect().bottom
+    layout.style.setProperty('--tidb-pad-bottom', Math.ceil(padBottom) + 'px')
+    const dockTop = world && !detached(traceDock.root)
+      ? traceDock.root.getBoundingClientRect().top : window.innerHeight - 16
+    layout.style.setProperty('--tidb-dock-top', Math.floor(dockTop) + 'px')
     const drawerHeight = Math.max(80, Math.floor(dockTop - dashboardBox.bottom - 16))
-    layout.style.setProperty('--tidb-dashboard-drawer-height', `${drawerHeight}px`)
+    layout.style.setProperty('--tidb-dashboard-drawer-height', drawerHeight + 'px')
     const metricsBox = dashboard.root.querySelector<HTMLElement>('[data-dashboard-metrics]')
       ?.getBoundingClientRect()
     const explanationBox = dashboard.root.querySelector<HTMLElement>('[data-dashboard-help][open] .tidb-dashboard__explanation')
       ?.getBoundingClientRect()
-    const labelInset = window.innerWidth <= 700 && explanationBox
+    const labelInset = detached(dashboard.root) ? contentTop
+      : window.innerWidth <= 700 && explanationBox
       ? explanationBox.bottom + 4
       : window.innerWidth <= 700 && dashboard.expanded && metricsBox
       ? metricsBox.bottom + 4
@@ -860,8 +921,10 @@ function boot(): void {
   dashboardLayoutObserver.observe(topbar)
   dashboardLayoutObserver.observe(viewActions)
   dashboardLayoutObserver.observe(dashboard.root)
-  if (world) dashboardLayoutObserver.observe(traceDock.root)
-  window.addEventListener('resize', syncDashboardLayout)
+  if (world) {
+    dashboardLayoutObserver.observe(traceDock.root)
+    dashboardLayoutObserver.observe(movementPad.root)
+  }
   syncDashboardLayout()
 
   let last = performance.now()
@@ -1051,7 +1114,7 @@ function boot(): void {
     window.removeEventListener('pagehide', onPageHide)
     themeObserver.disconnect()
     dashboardLayoutObserver.disconnect()
-    window.removeEventListener('resize', syncDashboardLayout)
+    panels?.dispose()
     compactDashboard.removeEventListener('change', onCompactDashboardChange)
     dashboard.dispose()
     cityUi.dispose()
