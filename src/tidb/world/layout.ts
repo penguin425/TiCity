@@ -360,3 +360,15 @@ export function boundsOverlap(a: PlanBounds, b: PlanBounds, gap = 0): boolean {
     b.maxZ + gap <= a.minZ
   )
 }
+
+/** Alternate overview projection. Points lie on the traffic deck above the water. */
+export const METROPOLIS = {
+  tidb: [-26, 9, 25],
+  pd: [63, 9, -238],
+  tiflash: [-188, 9, -138],
+  tikv: [151, 9, -45],
+  tiproxy: [-92, 9, 100],
+  ring: { x: 0, z: -108, rx: 255, rz: 256, y: 12 },
+  camera: [0, 136, 367],
+  target: [0, 42, 0],
+} as const

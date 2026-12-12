@@ -37,6 +37,7 @@ import { createTiFlashMppLabPanel } from './ui/tiflash-mpp-lab'
 import { createTracePlaybackDock } from './ui/trace-playback'
 import { createTransactionLabPanel } from './ui/transaction-lab'
 import { createCityDashboard } from './ui/dashboard'
+import { mountMetropolis } from './ui/metropolis'
 import { mountCityPanels, type CityPanels } from './ui/panels'
 import './ui/panel-mobile.css'
 import './ui/panels.css'
@@ -418,6 +419,7 @@ function boot(): void {
   let world: WorldHandle | null = null
   let disposed = false
   let panels: CityPanels | undefined
+  let metropolis: ReturnType<typeof mountMetropolis> | undefined
 
   const layout = document.createElement('div')
   layout.className = 'tidb-layout'
@@ -469,6 +471,7 @@ function boot(): void {
       mode: currentView,
       locale,
       hudExpanded: panelExpanded,
+      autoStart: new URLSearchParams(location.search).get('view') !== 'metropolis',
       onSelect,
     })
     world.update(simulation.state, currentTrace)
@@ -797,6 +800,7 @@ function boot(): void {
       inspectButton.textContent = copy[next].inspect
       panelButton.textContent = copy[next].panel
       panels?.setLocale(next)
+      metropolis?.setLocale(next)
       const skip = document.querySelector<HTMLElement>('.skip-link')
       if (skip) skip.textContent = copy[next].skip
       if (world) world.shell.renderer.domElement.setAttribute('aria-label', copy[next].canvas)
@@ -832,6 +836,7 @@ function boot(): void {
   panels = mountCityPanels(locale, {
     layout,
     launcher: wordmarkHost,
+    onMetropolis: world ? () => { void metropolis?.open() } : undefined,
     roots: {
       navigation: [topCluster], dashboard: [dashboard.root], controls: [hud],
       lab: labs, trace: [traceDock.root], movement: [movementPad.root],
@@ -874,6 +879,10 @@ function boot(): void {
       onCompactDashboardChange()
     },
   })
+
+  if (world) {
+    metropolis = mountMetropolis(layout, wordmarkHost, world.shell, locale, movementPad.release)
+  }
 
   function detached(panel: HTMLElement): boolean {
     return panel.hasAttribute('data-panel-floating') || panel.hasAttribute('data-panel-minimized')
@@ -1114,6 +1123,7 @@ function boot(): void {
     window.removeEventListener('pagehide', onPageHide)
     themeObserver.disconnect()
     dashboardLayoutObserver.disconnect()
+    metropolis?.dispose()
     panels?.dispose()
     compactDashboard.removeEventListener('change', onCompactDashboardChange)
     dashboard.dispose()

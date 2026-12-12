@@ -14,6 +14,11 @@ import type { CityTheme } from '../world/palette'
 import { CityAmbientOcclusionPass } from './ambient-occlusion'
 import { CITY_SUN_POSITION, createCityReflections } from './reflections'
 
+export interface CityView {
+  readonly scene: THREE.Scene
+  readonly camera: THREE.PerspectiveCamera
+}
+
 /** Owns lighting, offscreen targets and output conversion as one lifecycle. */
 export interface CityRendering {
   /** Completed City renders, independent of Three.js postprocessing passes. */
@@ -21,7 +26,7 @@ export interface CityRendering {
   setTheme(theme: CityTheme, appearance?: CityAppearance): void
   resize(width: number, height: number, pixelRatio: number): void
   invalidateShadows(): void
-  render(): void
+  render(view?: CityView): void
   dispose(): void
 }
 
@@ -170,11 +175,44 @@ export function createCityRendering(
     invalidateShadows(): void {
       renderer.shadowMap.needsUpdate = true
     },
-    render(): void {
+    render(view?: CityView): void {
       if (disposed) return
       // Counters describe the entire frame, including postprocessing passes.
       renderer.info.reset()
-      if (wideViewport) composer.render()
+      if (view) {
+        // Share the HDR pipeline and context with the normal City. The bay has
+        // its own lighting. The campus AO pass holds a different camera.
+        const exposure = renderer.toneMappingExposure
+        const previous = composer.readBuffer
+        const target = renderer.getRenderTarget()
+        const autoClear = renderer.autoClear
+        renderPass.scene = view.scene
+        renderPass.camera = view.camera
+        occlusion.enabled = false
+        bloom.enabled = true
+        bloom.strength = .225
+        bloom.radius = .39
+        bloom.threshold = .88
+        renderer.toneMappingExposure = .77
+        try {
+          composer.render()
+        } finally {
+          // The passes restore both settings themselves on a successful render.
+          if (renderer.getRenderTarget() !== target) renderer.setRenderTarget(target)
+          renderer.autoClear = autoClear
+          // Skipping AO makes the pass chain odd. Put MSAA back on the input.
+          if (composer.readBuffer !== previous) composer.swapBuffers()
+          renderer.toneMappingExposure = exposure
+          renderPass.scene = scene
+          renderPass.camera = camera
+          occlusion.enabled = true
+          bloom.enabled = theme === 'night'
+          bloom.strength = .2
+          bloom.radius = .35
+          bloom.threshold = 1.15
+        }
+      }
+      else if (wideViewport) composer.render()
       else renderer.render(scene, camera)
       // WebGLRenderer.info.render.frame increases for each render pass (Three
       // r185 WebGLRenderer.js), not once for an EffectComposer frame. Count

@@ -5,6 +5,26 @@ maps. There are no external image, font, HDR, analytics or cluster requests.
 The educational scene follows the model's topology and keeps architectural
 details separate from the state-driven database explanation.
 
+## Metropolis
+
+Choose **Layout → Metropolis** (**配置 → メトロポリス**) in 3D City, or open
+`?view=metropolis&lang=en` or `?view=metropolis&lang=ja`. Select a district to
+visit it. Drag or use the arrow keys to orbit. Pinch, scroll or use + and − to
+zoom. **Overview** or Home restores the opening view. **Labels** hides the signs
+and descriptions. Esc returns to the campus with its existing panel layout.
+
+![Metropolis at dusk, with five labelled districts](graphics/metropolis.png)
+
+A highlighted sign follows the target of the current trace event. PD beams
+illustrate timestamp and placement metadata only. Each illuminated TiKV trio
+represents the three voting peers of an example Region. TiFlash is a non-voting
+learner. The island count and vehicle traffic are scenery. The animation control
+freezes the scenery while the model and trace keep their own playback settings.
+
+The view loads on demand and shares the campus WebGL context. Water ripples
+sample a reflection cached until the camera or viewport changes. Reduced motion
+starts with the scenery paused and makes camera jumps instantaneous.
+
 ## Educational campus
 
 TiDB Fresh is the default appearance, combining white architecture and pale
