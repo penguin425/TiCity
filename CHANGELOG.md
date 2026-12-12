@@ -6,6 +6,15 @@ recorded in `NOTICE`.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-12
+
+- Move, resize and minimize City panels with a mouse, touch or keyboard.
+  Restore a panel by name, or hide all panels to see the city on its own.
+- Remember panel positions, sizes and minimized states in the browser.
+  Keep panels within the viewport when it changes and offer a layout reset.
+- Keep movement keys, lab details and trace controls accessible on small
+  screens. The simulation and model 10 are unchanged.
+
 ## [0.15.1] — 2026-12-12
 
 - Shorten the English and Japanese READMEs and link all three views to

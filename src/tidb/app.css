@@ -243,7 +243,8 @@ a {
   -webkit-user-select: none;
 }
 
-.tidb-movement-pad[hidden] {
+.tidb-movement-pad[hidden],
+.tidb-movement-pad__button[hidden] {
   display: none !important;
 }
 
@@ -3316,6 +3317,11 @@ a {
   ) {
     max-height: max(5rem, calc(100dvh - var(--tidb-content-top, 5.6rem) - 13.4rem));
   }
+
+  /* Opening Controls moves the trace dock below the lab. */
+  .tidb-layout[data-panel="open"] [data-panel-id="lab"] {
+    max-height: max(5rem, calc(var(--tidb-dock-top, 100dvh) - var(--tidb-content-top, 5.6rem) - 0.5rem));
+  }
 }
 
 @media (max-width: 900px) {
@@ -3340,7 +3346,7 @@ a {
 
 @media (max-width: 700px) {
   /* The metric drawer occupies the inspection area while its toggle retains focus. */
-  .tidb-layout[data-dashboard-expanded]:is([data-dashboard-expanded="true"], [data-dashboard-help-open="true"]) :is(
+  .tidb-layout[data-dashboard-expanded]:not([data-dashboard-detached]):is([data-dashboard-expanded="true"], [data-dashboard-help-open="true"]) :is(
     .tidb-transaction-lab, .tidb-lock-lab, .tidb-raft-lab,
     .tidb-protocol-lab, .tidb-gc-storage-lab, .tidb-tiflash-mpp-lab,
     .tidb-movement-pad

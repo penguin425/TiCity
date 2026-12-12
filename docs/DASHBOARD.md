@@ -22,6 +22,27 @@ activate it. Both palettes and day/night themes are supported.
 
 ![Expanded City dashboard on a phone](graphics/dashboard-mobile.png)
 
+## パネルの配置 / Panel layout
+
+左上の**配置**から、表示中のパネルを選びます。**移動・サイズ変更**では
+上部をドラッグして移動し、右下をドラッグして大きさを変えます。
+タッチ操作のほか、Tabで取っ手を選び、矢印キーでも調整できます。
+Shiftを押しながらなら1pxずつ動きます。**完了**で編集を終えます。
+
+**最小化**したパネルは上部の名前を押すと戻ります。**街だけを表示**は
+**パネルを表示**またはEscで解除できます。位置・サイズ・最小化状態は
+このブラウザーに保存されます。**配置をリセット**で指標の開閉状態も含めて
+初期配置に戻ります。
+
+Open **Layout** at the top left and choose **Move & resize** for a visible panel.
+Drag the top to move or the lower right to resize with a mouse or touch.
+Use Tab to select a handle and the arrow keys to adjust it. Hold Shift for
+one-pixel steps. Select **Done** to finish.
+
+Select a minimized panel's name at the top to restore it. Exit **Show city only**
+with **Show panels** or Esc. The browser remembers positions, sizes and minimized
+panels. **Reset layout** also restores the default metric visibility.
+
 ## Reading the six metrics / 6つの指標の意味
 
 Every value is visibly labelled **MODEL / SIMULATED**. These are read-only
