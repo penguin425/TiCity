@@ -73,7 +73,7 @@ export function interiorGuide(dialog: HTMLDialogElement, locale: Locale,
     diagram.steps.forEach(([short, long], i) => {
       const pin = pins[i].pin
       pin.lastElementChild!.textContent = short
-      pin.setAttribute('aria-label', (i + 1) + ' · ' + long)
+      pin.setAttribute('aria-label', (i + 1) + ' ' + short + ' · ' + long)
       const button = bars[i].step
       button.title = long
       button.setAttribute('aria-label', (i + 1) + ' · ' + long)

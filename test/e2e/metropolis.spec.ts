@@ -6,6 +6,18 @@ import { expect, test, type Page } from '@playwright/test'
 const ready = 'dialog.metro[open]:not([data-loading])'
 const districts = '.metro-landmark:visible'
 
+async function keyboardListeners(page: Page) {
+  const session = await page.context().newCDPSession(page)
+  try {
+    const { result } = await session.send('Runtime.evaluate', { expression: 'document' })
+    const { listeners } = await session.send('DOMDebugger.getEventListeners', { objectId: result.objectId! })
+    return listeners.filter(l => l.useCapture && (l.type === 'keydown' || l.type === 'keyup'))
+      .map(l => l.type).sort()
+  } finally {
+    await session.detach()
+  }
+}
+
 async function stopAfterLoad(page: Page) {
   await page.waitForSelector(ready)
   await page.evaluate(() => window.TICITY.world!.shell.stop())
@@ -35,6 +47,7 @@ test('Metropolis opens from Layout and preserves the canvas, panels and selected
     window.TICITY.setControl('paused', true)
     return { canvas: shell.renderer.domElement, trace: window.TICITY.trace }
   })
+  const keysBefore = await keyboardListeners(page)
   await page.locator('[data-action="panel-layout"]').click()
   await page.locator('[data-panel-minimize="trace"]').click()
   await page.locator('[data-action="panel-layout"]').click()
@@ -77,9 +90,12 @@ test('Metropolis opens from Layout and preserves the canvas, panels and selected
   await expect(page.locator('[data-metro="pause"]')).toHaveAccessibleName('Resume city animation')
   await page.locator('[data-metro="pause"]').click()
   await expect(page.locator('[data-metro="pause"]')).toHaveAccessibleName('Pause city animation')
+  await page.keyboard.down('Control')
   await page.keyboard.press('Escape')
+  await page.keyboard.up('Control')
   await page.evaluate(() => window.TICITY.world!.shell.stop())
   await expect(page.locator('.metro')).toBeHidden()
+  expect(await keyboardListeners(page)).toEqual(keysBefore)
   await expect(page).not.toHaveURL(/view=metropolis/)
   await expect(page).toHaveURL(/event=trace-1-event-16/)
   await expect(page.locator('[data-panel-id="trace"][data-panel-minimized]')).toBeAttached()
@@ -111,6 +127,7 @@ test('Japanese Metropolis link keeps all districts reachable on a portrait phone
   await renderOnce(page)
   await expect(page.locator('.metro-caption')).toContainText('投票には参加しません')
   await expect(page.locator('.metro-pin:visible')).toHaveCount(4)
+  await expect(page.locator('[data-pin="1"]')).toHaveAccessibleName(/^2 列スキャン/)
   await page.locator('[data-pin="1"]').click()
   await expect(page.locator('.metro-caption')).toContainText('必要な列だけ')
   await page.locator('[data-step="prev"]').click()
