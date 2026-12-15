@@ -67,6 +67,7 @@ dialog.metro {
     radial-gradient(ellipse at 49% 45%,transparent 58%,rgba(0,15,32,.25) 100%);
 }
 .metro-stage:focus-visible { outline:2px solid #b0edff; outline-offset:-2px; }
+.metro-stage[title] { cursor:pointer; }
 .metro-stage:active { cursor:grabbing; }
 .metro-map, .metro header { pointer-events:none; }
 .metro header {

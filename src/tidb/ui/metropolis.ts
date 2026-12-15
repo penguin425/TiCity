@@ -39,8 +39,10 @@ export function mountMetropolis(
     unmount = undefined
     layout.removeAttribute('data-metropolis')
     dialog.close()
-    dialog.replaceChildren()
+    // OrbitControls uses the stage's root to unregister keyboard listeners.
+    // Keep the stage attached even if Control is released after closing.
     shell.setPanorama(null)
+    dialog.replaceChildren(stage)
     if (!disposed) {
       shell.start()
       link(false)

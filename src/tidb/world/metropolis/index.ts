@@ -15,6 +15,7 @@ import { buildStorage, STORAGE_DECKS } from './storage'
 import { buildGateway } from './gateway'
 import { buildBridges } from './bridges'
 import { buildVessels } from './vessels'
+import { createInterior, type Interior } from './interiors'
 
 export const districts = ['tidb', 'pd', 'tikv', 'tiflash', 'tiproxy'] as const
 export type District = typeof districts[number]
@@ -100,6 +101,9 @@ export function buildMetropolis(scene: THREE.Scene) {
 }
 
 export interface Metropolis extends Panorama {
+  readonly interior: Interior | null
+  inspect(id: District): void
+  pick(x: number, y: number): District | null
   focus(id: District | null): void
   freeze(value: boolean): void
   cancelFocus(): void
@@ -141,18 +145,79 @@ export function createMetropolis(shell: CityShell, host: HTMLElement,
   let disposed = false
   function cancelFocus() { transition = 1 }
   orbit.addEventListener('start', cancelFocus)
-  return {
-    scene, camera, orbit, cancelFocus,
-    resize(width, height) {
-      camera.aspect = width / height
+  const cityEye = new THREE.Vector3(), cityTarget = new THREE.Vector3()
+  const ray = new THREE.Raycaster(), pointer = new THREE.Vector2()
+  const districtsByObject = new Map<THREE.Object3D, District>()
+  for (const id of districts) districtsByObject.set(scene.getObjectByName('metropolis:' + id)!, id)
+  const buildings = [...districtsByObject.keys(), scene.getObjectByName('metropolis:skyline')!]
+  let room: Interior | null = null
+  let width = 1, height = 1
+  let invalidate = true
+
+  function frame() {
+    invalidate = true
+    camera.aspect = width / height
+    if (room) {
+      // Leave room above the machine for its four projected stops.
+      const zoom = THREE.MathUtils.clamp(height / 800, .94, 1.08)
+      camera.zoom = Math.min(zoom, camera.aspect * .79)
+      camera.setViewOffset(width, height, 0, height * .05, width, height)
+    } else {
       // Keep the centre of every district in frame on tall, narrow phones.
       const portrait = Math.min(.355, camera.aspect * .71)
       camera.zoom = Math.min(1, Math.max(portrait, camera.aspect / 1.69))
-      camera.updateProjectionMatrix()
+      camera.clearViewOffset()
+    }
+  }
+
+  return {
+    get scene() { return room?.scene ?? scene },
+    get interior() { return room },
+    camera, orbit, cancelFocus,
+    resize(w, h) {
+      width = w
+      height = h
+      frame()
       const ratio = shell.renderer.getPixelRatio()
       bay.resize(width * ratio, height * ratio)
     },
+    pick(x, y) {
+      if (room) return null
+      // Only test solid architecture on tap. The clock rays, glows and
+      // passing traffic should never intercept a tap on a building.
+      camera.updateMatrixWorld()
+      ray.setFromCamera(pointer.set(x, y), camera)
+      const hit = ray.intersectObjects(buildings).find(({ object }) =>
+        object instanceof THREE.Mesh && object.material.blending !== THREE.AdditiveBlending)
+      let root = hit?.object
+      while (root?.parent && root.parent !== scene) root = root.parent
+      return root ? districtsByObject.get(root) ?? null : null
+    },
+    inspect(id) {
+      const next = createInterior(id, scene.environment)
+      if (room) room.dispose()
+      else {
+        cityEye.copy(camera.position)
+        cityTarget.copy(orbit.target)
+      }
+      room = next
+      cancelFocus()
+      camera.position.set(10, 50, 110)
+      orbit.target.set(0, 6, 0)
+      orbit.maxDistance = 210
+      orbit.update()
+      frame()
+    },
     focus(id) {
+      if (room) {
+        room.dispose()
+        room = null
+        camera.position.copy(cityEye)
+        orbit.target.copy(cityTarget)
+        orbit.maxDistance = 810
+        orbit.update()
+        frame()
+      }
       from.copy(camera.position)
       origin.copy(orbit.target)
       if (id) {
@@ -164,10 +229,18 @@ export function createMetropolis(shell: CityShell, host: HTMLElement,
         target.set(...plan.target)
         to.set(...plan.camera)
       }
-      transition = 0
+      transition = from.distanceToSquared(to) + origin.distanceToSquared(target) < 1e-8 ? 1 : 0
     },
     freeze(next) { frozen = next },
     update(dt, playback, reducedMotion) {
+      const redraw = invalidate
+      invalidate = false
+      if (room) {
+        camera.updateMatrixWorld()
+        const changed = room.update(camera, frozen ? 0 : dt)
+        project(camera, playback)
+        return changed || redraw
+      }
       if (transition < 1) {
         transition = reducedMotion ? 1 : Math.min(1, transition + dt * 1.15)
         const t = transition * transition * (3 - 2 * transition)
@@ -192,13 +265,15 @@ export function createMetropolis(shell: CityShell, host: HTMLElement,
       }
       const moved = bay.update(shell.renderer, time)
       project(camera, playback)
-      return moved || !frozen
+      return redraw || moved || !frozen
     },
     dispose() {
       if (disposed) return
       disposed = true
       orbit.removeEventListener('start', cancelFocus)
       orbit.dispose()
+      room?.dispose()
+      room = null
       bay.dispose()
       scene.environment = null
       factory.dispose(scene)

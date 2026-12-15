@@ -154,6 +154,49 @@ describe('metropolis', () => {
     }
   })
 
+  it('suspends the bay while inspecting a district and releases each machine on the way out', () => {
+    const { view, renderer, environment } = panorama()
+    const city = view.scene
+    const camera = view.camera
+    const initial = camera.position.clone()
+    const ferry = city.getObjectByName('metropolis:harbour-ferry')!
+    const before = ferry.position.clone()
+    try {
+      view.inspect('tikv')
+      const raft = view.scene
+      expect(raft.environment).toBe(environment)
+      expect(view.pick(0, 0)).toBeNull()
+      expect(view.update(.5, idle, false)).toBe(true)
+      expect(view.interior?.phase).toBeGreaterThan(0)
+      view.freeze(true)
+      expect(view.update(.5, idle, false)).toBe(false)
+      view.resize(800, 450)
+      expect(view.update(.5, idle, false)).toBe(true)
+      expect(view.update(.5, idle, false)).toBe(false)
+      view.inspect('pd')
+      expect(raft.children).toHaveLength(0)
+      const clock = view.scene
+      expect(view.update(.5, idle, false)).toBe(true)
+      expect(renderer.render).toHaveBeenCalledTimes(1)
+      expect(ferry.position).toEqual(before)
+      view.focus(null)
+      expect(view.scene).toBe(city)
+      expect(clock.children).toHaveLength(0)
+      expect(view.interior).toBeNull()
+      expect(camera.view?.enabled).toBe(false)
+      expect(view.update(.1, idle, false)).toBe(true)
+      expect(camera.position.distanceTo(initial)).toBeLessThan(1e-6)
+      expect(view.update(.1, idle, false)).toBe(false)
+      view.inspect('tidb')
+      const sql = view.scene
+      view.dispose()
+      expect(sql.children).toHaveLength(0)
+      expect(city.children).toHaveLength(0)
+    } finally {
+      view.dispose()
+    }
+  })
+
   it('releases shared resources, instance buffers and the mirror once, preserving the shell environment', () => {
     const { view, renderer, environment } = panorama()
     const resources = new Set<THREE.Material | THREE.Texture | THREE.BufferGeometry | THREE.InstancedMesh>()

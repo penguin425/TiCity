@@ -26,7 +26,7 @@ export const METROPOLIS_COPY: Record<Locale, MetropolisCopy> = {
     loading: '水上都市を描画中…', error: '水上都市を表示できませんでした。',
     exit: '3D City に戻る', home: '全景', labels: '案内板',
     pause: '街の動きを止める', play: '街の動きを再開',
-    help: 'ドラッグで回転、ピンチまたはホイールでズーム。案内板を選ぶと各地区へ移動します。矢印キーで回転、＋と－でズーム、Escで戻ります。',
+    help: 'ドラッグで回転、ピンチまたはホイールでズーム。建物か案内板で内部を開き、1〜4で工程を選びます。Homeで全景へ。矢印キーで回転、＋と－でズーム、Escで戻ります。',
     node: 'ノード', voters: '投票権を持つ3ピア', disclosure: 'MODEL / SIMULATED',
     districts: {
       tiproxy: ['TiProxy', '接続ゲートウェイ', 'セッションの振り分け', 'クライアントの接続を利用可能なTiDBサーバーに振り分けます。'],
@@ -41,7 +41,7 @@ export const METROPOLIS_COPY: Record<Locale, MetropolisCopy> = {
     loading: 'Building the metropolis…', error: 'The metropolis could not be displayed.',
     exit: 'Back to 3D City', home: 'Overview', labels: 'Labels',
     pause: 'Pause city animation', play: 'Resume city animation',
-    help: 'Drag or use the arrow keys to rotate. Pinch, scroll or use + and − to zoom. Choose a label to visit a district. Esc returns to City.',
+    help: 'Drag or use the arrow keys to rotate. Pinch, scroll or use + and − to zoom. Choose a building or label to look inside. Use 1–4 to inspect a step and Home for the overview. Esc returns to City.',
     node: 'Node', voters: '3 voting peers', disclosure: 'MODEL / SIMULATED',
     districts: {
       tiproxy: ['TiProxy', 'Connection gateway', 'Session routing', 'Accepts client connections and routes sessions to available TiDB servers.'],
