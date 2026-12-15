@@ -4,11 +4,13 @@ import { Vector3, type PerspectiveCamera } from 'three'
 import type { CityShell } from '../engine/shell'
 import type { TraceFlowPlayback } from '../engine/trace-flows'
 import {
-  createMetropolis, crowns, districts, groups, landmarks, type District,
+  createMetropolis, crowns, districts, groups, landmarks, type District, type Metropolis,
 } from '../world/metropolis'
 import type { XYZ } from '../world/metropolis/kit'
 import type { Locale } from './catalog'
 import { METROPOLIS_COPY } from './metropolis-copy'
+import { INTERIOR_COPY } from './metropolis-interior-copy'
+import { interiorGuide } from './metropolis-interior'
 import { element, svgElement } from './dom'
 
 const offsets: Record<District, readonly [number, number]> = {
@@ -22,6 +24,7 @@ const compact: Record<District, readonly [number, number]> = {
 const detailX = [-.03, -.026, .036, -.013, -.01, .017]
 const detailY = [-.012, .024, -.009, -.04, .04, -.031]
 const paths = {
+  section: 'M12 2L2 7l10 5 10-5-10-5Z M2 12l10 5 10-5 M2 17l10 5 10-5',
   home: 'M3 9V4h5 M16 4h5v5 M21 15v5h-5 M8 20H3v-5 M8 12h8 M12 8v8',
   labels: 'M3 4h18v13H10l-5 4v-4H3Z M7 9h10 M7 12h6',
   pause: 'M8 5v14 M16 5v14',
@@ -45,11 +48,71 @@ function activity(playback: TraceFlowPlayback): District | undefined {
   if (id.startsWith('tiproxy-')) return 'tiproxy'
 }
 
+function bindBuildings(stage: HTMLElement, view: Metropolis, inspect: (id: District) => void,
+  hint: (id: District) => string, freeOrbit: () => void,
+) {
+  const input = new AbortController()
+  const signal = input.signal
+  let pointer = -1, downX = 0, downY = 0
+  let timer: number | undefined
+  function pick(x: number, y: number) {
+    const rect = stage.getBoundingClientRect()
+    return view.pick(2 * (x - rect.left) / rect.width - 1, 1 - 2 * (y - rect.top) / rect.height)
+  }
+  function clearHint() {
+    window.clearTimeout(timer)
+    stage.removeAttribute('title')
+  }
+  function cancel() { pointer = -1 }
+  // OrbitControls captures the pointer. Reject a drag even when it ends
+  // right where it began, and never treat the end of a pinch as a tap.
+  stage.addEventListener('pointerdown', e => {
+    clearHint()
+    pointer = e.button === 0 && e.isPrimary && !view.interior ? e.pointerId : -1
+    downX = e.clientX
+    downY = e.clientY
+    if (!e.isPrimary) freeOrbit()
+  }, { signal })
+  function dragged(e: PointerEvent) {
+    return Math.hypot(e.clientX - downX, e.clientY - downY) > 5
+  }
+  stage.addEventListener('pointermove', e => {
+    if (pointer === e.pointerId && dragged(e)) {
+      freeOrbit()
+      cancel()
+    }
+    if (e.pointerType !== 'mouse' || e.buttons || view.interior) return
+    // Only cast once the cursor settles, never on each frame of a drag.
+    clearHint()
+    timer = window.setTimeout(() => {
+      const id = pick(e.clientX, e.clientY)
+      if (id) stage.title = hint(id)
+    }, 110)
+  }, { signal })
+  stage.addEventListener('pointerleave', clearHint, { signal })
+  stage.addEventListener('wheel', freeOrbit, { signal, passive: true })
+  stage.addEventListener('pointercancel', cancel, { signal })
+  stage.addEventListener('pointerup', e => {
+    if (e.pointerId !== pointer) return
+    cancel()
+    if (dragged(e)) return
+    const id = pick(e.clientX, e.clientY)
+    if (id) inspect(id)
+  }, { signal })
+  view.orbit.addEventListener('change', clearHint)
+  return () => {
+    clearHint()
+    input.abort()
+    view.orbit.removeEventListener('change', clearHint)
+  }
+}
+
 export function mountMap(
   shell: CityShell, dialog: HTMLDialogElement, stage: HTMLElement, locale: Locale,
   exit: HTMLButtonElement, ready: () => void,
 ) {
   const copy = METROPOLIS_COPY[locale]
+  const labelsCopy = INTERIOR_COPY[locale]
   const heading = element('h2', { text: copy.title })
   const frame = svgElement('svg', { viewBox: '0 0 1600 80', preserveAspectRatio: 'none', 'aria-hidden': 'true' })
   for (const d of [
@@ -65,8 +128,10 @@ export function mountMap(
   info.hidden = true
   let selected: District | null = null
   let showLabels = true
+  let cityLabels = true
   const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
   let frozen = motion.matches
+  let roomPaused = motion.matches
   let first = true
   let dirty = true
   const projection = new Vector3()
@@ -79,19 +144,45 @@ export function mountMap(
   let current: District | undefined
   let guide = true
 
-  function focus(id: District | null) {
+  function focus(id: District | null, inside = true) {
+    if (!view.interior) cityLabels = showLabels
+    if (!id || !inside) setLabels(cityLabels)
+    else if (!view.interior) setLabels(true)
     selected = id
     guide = !id
     dirty = true
-    info.hidden = !id
-    if (id) {
-      const [title, , , about] = copy.districts[id]
-      info.replaceChildren(element('small', { text: copy.disclosure }), element('strong', { text: title }), element('p', { text: about }))
-      home.focus({ preventScroll: true })
+    map.hidden = !!id || !showLabels
+    info.hidden = !id || inside
+    section.hidden = !id
+    if (id && inside) {
+      view.inspect(id)
+      if (roomPaused) view.interior?.seek(0)
     } else {
-      stage.focus({ preventScroll: true })
+      view.focus(id)
+      if (id) {
+        const [title, , , about] = copy.districts[id]
+        info.replaceChildren(element('small', { text: copy.disclosure }), element('strong', { text: title }), element('p', { text: about }))
+        section.focus({ preventScroll: true })
+      } else {
+        stage.focus({ preventScroll: true })
+      }
     }
-    view.focus(id)
+    cutaway.show(view.interior)
+    const name = view.interior ? labelsCopy.outside : labelsCopy.inside
+    section.lastElementChild!.textContent = name
+    section.title = name
+    section.setAttribute('aria-label', name)
+    syncMotion()
+  }
+
+  function seek(step: number) {
+    const room = view.interior
+    if (!room) return
+    roomPaused = true
+    syncMotion()
+    room.seek(step)
+    cutaway.update(room)
+    dirty = true
   }
   function action(id: keyof typeof paths, name: string, fn: () => void) {
     const button = element('button', { attrs: { type: 'button', 'data-metro': id, title: name, 'aria-label': name } },
@@ -100,28 +191,38 @@ export function mountMap(
     return button
   }
   const home = action('home', copy.home, () => focus(null))
-  const toggle = action('labels', copy.labels, () => {
-    showLabels = !showLabels
+  const section = action('section', labelsCopy.inside, () => focus(selected, !view.interior))
+  section.hidden = true
+  const toggle = action('labels', copy.labels, () => setLabels(!showLabels))
+  function setLabels(visible: boolean) {
+    showLabels = visible
     toggle.setAttribute('aria-pressed', String(showLabels))
     dialog.toggleAttribute('data-clean', !showLabels)
     dirty = true
-  })
+  }
   toggle.setAttribute('aria-pressed', 'true')
   const pause = action('pause', copy.pause, () => {
-    frozen = !frozen
+    if (view.interior) roomPaused = !roomPaused
+    else frozen = !frozen
     syncMotion()
   })
   function syncMotion() {
-    view.freeze(frozen)
-    const name = frozen ? copy.play : copy.pause
-    pause.replaceChildren(icon(frozen ? 'play' : 'pause'))
+    const paused = view.interior ? roomPaused : frozen
+    view.freeze(paused)
+    cutaway.motion(paused)
+    const name = view.interior ? (paused ? labelsCopy.resume : labelsCopy.pause) : (paused ? copy.play : copy.pause)
+    pause.replaceChildren(icon(paused ? 'play' : 'pause'))
     pause.title = name
     pause.setAttribute('aria-label', name)
   }
   exit.replaceChildren(icon('exit'), element('span', { text: copy.exit }))
-  toolbar.append(home, toggle, pause)
+  const cutaway = interiorGuide(dialog, locale, focus, seek)
+  toolbar.append(home, section, toggle, pause)
   dialog.append(header, map, info, toolbar)
 
+  function hint(id: District) {
+    return copy.districts[id][0] + ' · ' + labelsCopy.inside
+  }
   function tag(point: XYZ, district: District, detail?: string) {
     const id = detail ? undefined : district
     const button = element('button', { attrs: { type: 'button' }, className: id ? 'metro-landmark' : 'metro-tag' })
@@ -132,7 +233,8 @@ export function mountMap(
     if (id) {
       const [name, one, two] = copy.districts[id]
       button.dataset.district = id
-      button.setAttribute('aria-label', [name, one, two].join(' · '))
+      button.title = hint(id)
+      button.setAttribute('aria-label', [name, one, two, labelsCopy.inside].join(' · '))
       button.append(element('strong', { text: name }), element('span', { text: one }), element('span', { text: two }))
     } else {
       button.textContent = detail ?? ''
@@ -156,9 +258,11 @@ export function mountMap(
       ready()
       first = false
     }
-    const next = frozen ? undefined : activity(playback)
+    const room = view.interior
+    const next = (room ? roomPaused : frozen) ? undefined : activity(playback)
     if (current !== next) {
       current = next
+      cutaway.receive(next)
       for (const { button, id } of labels) {
         if (!id) continue
         button.toggleAttribute('data-receiving', id === next)
@@ -166,12 +270,17 @@ export function mountMap(
         else button.removeAttribute('aria-current')
       }
     }
+    if (room && cutaway.update(room)) dirty = true
     camera.getWorldDirection(dir)
     if (!dirty && oldAspect === camera.aspect && lastPosition.equals(camera.position) && lastDirection.equals(dir)) return
     dirty = false
     oldAspect = camera.aspect
     lastPosition.copy(camera.position)
     lastDirection.copy(dir)
+    if (room) {
+      if (showLabels) cutaway.project(room, camera)
+      return
+    }
     const width = dialog.clientWidth, height = dialog.clientHeight
     const portrait = width < height * 1.08
     const scale = Math.min(width, height * 16 / 9)
@@ -226,9 +335,13 @@ export function mountMap(
   }
   const view = createMetropolis(shell, stage, position)
   function freeOrbit() { guide = false; dirty = true }
-  view.orbit.addEventListener('start', freeOrbit)
+  const unbind = bindBuildings(stage, view, focus, hint, freeOrbit)
   const onKey = (e: KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return
+    if (view.interior && /^[1-4]$/.test(e.key)) {
+      e.preventDefault()
+      return seek(Number(e.key) - 1)
+    }
     const keys = ['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', '-', '=', '+', 'Home']
     if (!keys.includes(e.key)) return
     e.preventDefault()
@@ -246,7 +359,10 @@ export function mountMap(
     view.orbit.update()
   }
   const onResize = () => { dirty = true; measured = false }
-  const onMotion = () => { frozen = motion.matches; syncMotion() }
+  const onMotion = () => {
+    frozen = roomPaused = motion.matches
+    syncMotion()
+  }
   motion.addEventListener('change', onMotion)
   dialog.addEventListener('keydown', onKey)
   window.addEventListener('resize', onResize)
@@ -257,7 +373,8 @@ export function mountMap(
     motion.removeEventListener('change', onMotion)
     dialog.removeEventListener('keydown', onKey)
     window.removeEventListener('resize', onResize)
+    unbind()
+    dialog.removeAttribute('data-interior')
     dialog.removeAttribute('data-clean')
-    view.orbit.removeEventListener('start', freeOrbit)
   }
 }

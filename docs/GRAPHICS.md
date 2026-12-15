@@ -8,14 +8,32 @@ details separate from the state-driven database explanation.
 ## Metropolis
 
 Choose **Layout → Metropolis** (**配置 → メトロポリス**) in 3D City, or open
-`?view=metropolis&lang=en` or `?view=metropolis&lang=ja`. Select a district to
-visit it. Drag or use the arrow keys to orbit. Pinch, scroll or use + and − to
-zoom. **Overview** or Home restores the opening view. **Labels** hides the signs
-and descriptions. Esc returns to the campus with its existing panel layout.
+`?view=metropolis&lang=en` or `?view=metropolis&lang=ja`. Select a building or its
+sign to see an animated example of the work inside. The five tabs switch
+between districts. Select a numbered marker, press 1–4 or use the previous
+and next buttons to pause at a particular step. Play resumes the example.
+
+Drag or use the arrow keys to orbit. Pinch, scroll or use + and − to zoom.
+**Exterior** shows the district in its surroundings. **Inside** reopens the
+example. **Overview** or Home restores the opening view. **Labels** hides
+the annotations. Esc returns to the campus with its existing panel layout.
 
 ![Metropolis at dusk, with five labelled districts](graphics/metropolis.png)
 
-A highlighted sign follows the target of the current trace event. PD beams
+A highlighted sign or a dot on a district tab follows the current trace target.
+The four steps in each interior are illustrative loops, independent of trace
+playback. They use no submitted SQL, result rows or measured timing.
+
+| District | Example in the model | TiDB v8.5 reference |
+| --- | --- | --- |
+| TiProxy | Route a new connection to an available backend and relay its session | [Load balancing](https://github.com/pingcap/docs/blob/release-8.5/tiproxy/tiproxy-load-balance.md) |
+| TiDB | Parse a SELECT, rewrite its logical plan, select a physical plan and execute it | [SQL optimization](https://github.com/pingcap/docs/blob/release-8.5/sql-optimization-concepts.md) |
+| PD | Allocate a timestamp using physical milliseconds and a logical counter | [TSO](https://github.com/pingcap/docs/blob/release-8.5/tso.md) |
+| TiKV | Replicate a current-term log entry, confirm a majority and apply the entry in one Region | [Raft persistence and apply](https://github.com/pingcap/docs/blob/release-8.5/latency-breakdown.md) |
+| TiFlash | Replicate changes, scan two columns, redistribute subtotals and aggregate by key | [MPP exchange](https://github.com/pingcap/docs/blob/release-8.5/explain-mpp.md) |
+
+The TiKV example illustrates Region replication. Atomic transaction commit
+across Regions is a separate protocol. PD beams
 illustrate timestamp and placement metadata only. Each illuminated TiKV trio
 represents the three voting peers of an example Region. TiFlash is a non-voting
 learner. The island count and vehicle traffic are scenery. The animation control
@@ -23,7 +41,9 @@ freezes the scenery while the model and trace keep their own playback settings.
 
 The view loads on demand and shares the campus WebGL context. Water ripples
 sample a reflection cached until the camera or viewport changes. Reduced motion
-starts with the scenery paused and makes camera jumps instantaneous.
+starts with the scenery and examples paused and makes camera jumps instantaneous.
+Only the selected interior is built. Switching districts or leaving the
+interior releases its geometry and materials.
 
 ## Educational campus
 
